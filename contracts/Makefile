@@ -92,7 +92,7 @@ clean:
 	rm -rf ./typechain
 
 coverage: node_modules | forge
-	forge coverage --ffi --report lcov -C ./src
+	forge coverage --ffi --report lcov -C ./contracts
 	@if [ "$(shell uname)" = "Darwin" ]; then \
 		genhtml -o coverage_report lcov.info --branch-coverage --ignore-errors category; \
 	else \
