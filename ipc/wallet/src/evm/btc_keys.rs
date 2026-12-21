@@ -39,7 +39,7 @@ pub fn parse_and_validate_secret_key(private_key_data: &[u8]) -> Result<SecretKe
 
 /// Serialize a public key to the xonly format, which is used in Bitcoin.
 pub fn get_xonly_public_key_serialized(secret_key: &libsecp256k1::SecretKey) -> Result<Vec<u8>> {
-    let public_key = PublicKey::from_secret_key(&secret_key);
+    let public_key = PublicKey::from_secret_key(secret_key);
     let serialized = public_key.serialize_compressed();
     if serialized[0] == libsecp256k1_core::util::TAG_PUBKEY_EVEN {
         Ok(serialized[1..].to_vec())

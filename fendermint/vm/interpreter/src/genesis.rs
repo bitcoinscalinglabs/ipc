@@ -279,10 +279,8 @@ impl GenesisBuilder {
             .ipc
             .as_ref()
             .and_then(|ipc| ipc.reward.as_ref())
-            .and_then(|_| {
-                Some(RewardState {
-                    last_minted_snapshot: None,
-                })
+            .map(|_| RewardState {
+                last_minted_snapshot: None,
             });
 
         let out = GenesisOutput {

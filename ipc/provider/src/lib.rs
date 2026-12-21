@@ -274,6 +274,7 @@ impl IpcProvider {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn join_subnet(
         &mut self,
         subnet: SubnetID,
@@ -304,7 +305,7 @@ impl IpcProvider {
 
                 JoinParams::Eth(EthJoinParams {
                     subnet_id: subnet,
-                    sender: sender,
+                    sender,
                     collateral,
                     metadata: public_key.serialize().to_vec(),
                 })
@@ -396,7 +397,7 @@ impl IpcProvider {
 
                 JoinParams::Eth(EthJoinParams {
                     subnet_id: subnet,
-                    sender: sender,
+                    sender,
                     collateral,
                     metadata: Vec::new(),
                 })
@@ -458,7 +459,7 @@ impl IpcProvider {
 
                 JoinParams::Eth(EthJoinParams {
                     subnet_id: subnet,
-                    sender: sender,
+                    sender,
                     collateral,
                     metadata: Vec::new(),
                 })
@@ -546,7 +547,7 @@ impl IpcProvider {
                 let sender = self.check_sender(from)?;
                 KillSubnetParams::Eth(EthKillSubnetParams {
                     subnet_id: subnet,
-                    sender: sender,
+                    sender,
                 })
             }
             config::subnet::SubnetConfig::Btc(_) => {
@@ -598,7 +599,7 @@ impl IpcProvider {
                 FundParams::Eth(EthFundParams {
                     parent_gateway_addr,
                     subnet_id: subnet,
-                    sender: sender,
+                    sender,
                     to: to.unwrap_or(sender),
                     amount,
                 })
@@ -726,6 +727,7 @@ impl IpcProvider {
     }
 
     /// Initiate a cross-subnet ERC20 transfer from `source_subnet`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn transfer_erc_token(
         &mut self,
         source_gateway_addr: Option<Address>,
@@ -1154,12 +1156,10 @@ impl IpcProvider {
     pub fn new_btc_key(&self) -> anyhow::Result<EthKeyAddress> {
         let key_info = ipc_wallet::random_btc_secret_key();
         let keystore = self.evm_wallet()?;
-
-        let out = keystore
+        let mut keystore = keystore
             .write()
-            .map_err(|_| anyhow!("Poisoned lock while writing to btc keystore"))?
-            .put(key_info);
-        out
+            .map_err(|_| anyhow!("Poisoned lock while writing to btc keystore"))?;
+        keystore.put(key_info)
     }
 
     pub fn import_btc_key_from_privkey(&self, private_key: &str) -> anyhow::Result<EthKeyAddress> {

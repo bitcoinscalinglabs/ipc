@@ -221,7 +221,7 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
                     manager,
                 )
                 .with_eots_tally(eots_votes.clone())
-                .with_push_chain_meta(testing_settings.map_or(true, |t| t.push_chain_meta));
+                .with_push_chain_meta(testing_settings.is_none_or(|t| t.push_chain_meta));
             tracing::info!("created interpreter with subnet_id: {:?}", own_subnet_id);
             interpreter
         }
@@ -235,7 +235,7 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
                 settings.fvm.exec_in_check,
                 UpgradeScheduler::new(),
             )
-            .with_push_chain_meta(testing_settings.map_or(true, |t| t.push_chain_meta));
+            .with_push_chain_meta(testing_settings.is_none_or(|t| t.push_chain_meta));
             tracing::info!("created interpreter with subnet_id: {:?}", own_subnet_id);
             interpreter
         }
@@ -249,7 +249,6 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
         false,
         settings.abci.block_max_msgs,
     );
-
 
     // tracing::info!("temporarily disabling topdown finality");
     // let topdown_enabled = false;
@@ -319,13 +318,7 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
         let parent_finality_votes = parent_finality_votes.clone();
         let eots_votes = eots_votes.clone();
         tokio::spawn(async move {
-            dispatch_resolver_events(
-                rx,
-                parent_finality_votes,
-                eots_votes,
-                topdown_enabled,
-            )
-            .await;
+            dispatch_resolver_events(rx, parent_finality_votes, eots_votes, topdown_enabled).await;
         });
 
         tracing::info!("starting the IPLD Resolver Service...");

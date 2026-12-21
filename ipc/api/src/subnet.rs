@@ -74,6 +74,7 @@ pub enum AssetKind {
     ERC20,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum ConstructParams {
     Eth(EthConstructParams),
     Btc(BtcConstructParams),

@@ -28,12 +28,7 @@ fn console_level(config: &TracingSettings) -> String {
         .ok()
         .or_else(|| std::env::var("RUST_LOG").ok())
         .or_else(|| std::env::var("LOG_LEVEL").ok())
-        .or_else(|| {
-            config
-                .console
-                .as_ref()
-                .and_then(|c| c.level.clone())
-        })
+        .or_else(|| config.console.as_ref().and_then(|c| c.level.clone()))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "info".to_string())
 }

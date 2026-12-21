@@ -20,8 +20,8 @@ use transfer::{Transfer, TransferArgs};
 
 pub mod fund;
 pub mod propagate;
-pub mod release;
 mod query_token_metadata;
+pub mod release;
 mod topdown_cross;
 mod transfer;
 mod transfer_erc;

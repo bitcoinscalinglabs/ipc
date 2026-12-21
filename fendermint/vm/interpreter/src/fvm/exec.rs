@@ -234,12 +234,9 @@ where
 
         let height = state.block_height();
 
-        let created = checkpoint::maybe_create_checkpoint(
-            &self.gateway,
-            &mut state,
-            &mut block_end_events,
-        )
-        .context("failed to create checkpoint")?;
+        let created =
+            checkpoint::maybe_create_checkpoint(&self.gateway, &mut state, &mut block_end_events)
+                .context("failed to create checkpoint")?;
         let updates = created.map(|(_, updates)| updates).unwrap_or_default();
 
         // The subnet final height: the gateway's below the first conflict with EOTS finality,

@@ -266,6 +266,12 @@ impl Pending {
     }
 }
 
+/// A recorded checkpoint: subnet height, block hash, kill flag.
+type RecordedCheckpoint = (u64, [u8; 32], bool);
+
+/// The commitment of each vote by EOTS key and block hash.
+type VerifiedCommitments = HashMap<([u8; 32], [u8; 32]), EotsNonceCommitment>;
+
 struct Inner {
     /// The power tables by the first height they apply to
     power_tables: BTreeMap<u64, HashMap<KeyBytes, Weight>>,
@@ -273,8 +279,8 @@ struct Inner {
     eots_keys: HashMap<[u8; 32], [u8; 32]>,
     /// EOTS key to its recorded commitments with their Bitcoin heights
     commitments: HashMap<[u8; 32], Vec<(EotsNonceCommitment, u64)>>,
-    /// The latest recorded checkpoint: subnet height, block hash, kill flag
-    checkpoint: Option<(u64, [u8; 32], bool)>,
+    /// The latest recorded checkpoint
+    checkpoint: Option<RecordedCheckpoint>,
     /// The Bitcoin height of the block that recorded `checkpoint`, 0 while there is none
     checkpoint_bitcoin_height: u64,
     /// Whether the recorded state was read at least once
@@ -284,7 +290,7 @@ struct Inner {
     monitor_read_for: u64,
     /// The latest Bitcoin height read for an agreed state, with the checkpoint recorded at or
     /// below it
-    agreed_read: Option<(u64, Option<(u64, [u8; 32], bool)>)>,
+    agreed_read: Option<(u64, Option<RecordedCheckpoint>)>,
     /// Whether the power tables come from the store
     stored_power_tables: bool,
     /// The chain's block hashes
@@ -295,7 +301,7 @@ struct Inner {
     /// The accepted votes by height and EOTS key, at most two per key
     votes: BTreeMap<u64, HashMap<[u8; 32], Vec<ValidatorVote>>>,
     /// The commitment each held vote was verified against, by height, EOTS key and block hash
-    verified: BTreeMap<u64, HashMap<([u8; 32], [u8; 32]), EotsNonceCommitment>>,
+    verified: BTreeMap<u64, VerifiedCommitments>,
     /// The cryptographic checks that the carried votes of the latest checked proposal passed, for
     /// the votes not held
     checked_proposal: Vec<(ValidatorVote, CryptoCheck)>,

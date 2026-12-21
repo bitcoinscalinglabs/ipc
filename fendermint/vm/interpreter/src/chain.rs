@@ -22,8 +22,8 @@ use fendermint_vm_message::{
     ipc::{BottomUpCheckpoint, CertifiedMessage, IpcMessage, SignedRelayedMessage},
 };
 use fendermint_vm_resolver::pool::{ResolveKey, ResolvePool};
-use fendermint_vm_topdown::proxy::IPCProviderProxyWithLatency;
 use fendermint_vm_topdown::eots::EotsTally;
+use fendermint_vm_topdown::proxy::IPCProviderProxyWithLatency;
 use fendermint_vm_topdown::voting::{ValidatorKey, VoteTally};
 use fendermint_vm_topdown::{
     CachedFinalityProvider, IPCParentFinality, ParentFinalityProvider, ParentViewProvider, Toggle,
@@ -702,6 +702,9 @@ mod tests {
     fn a_proposal_with_two_eots_finality_messages_is_rejected() {
         assert!(at_most_one_eots_finality(&[]));
         assert!(at_most_one_eots_finality(&[eots_finality()]));
-        assert!(!at_most_one_eots_finality(&[eots_finality(), eots_finality()]));
+        assert!(!at_most_one_eots_finality(&[
+            eots_finality(),
+            eots_finality()
+        ]));
     }
 }

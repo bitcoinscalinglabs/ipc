@@ -138,7 +138,9 @@ where
         for item in self.collection.iterate(&tx) {
             match item.context("EOTS store read failed")? {
                 (_, EotsValue::Vote(v)) => state.votes.push(v),
-                (EotsKey::Block(height), EotsValue::Block(hash)) => state.blocks.push((height, hash)),
+                (EotsKey::Block(height), EotsValue::Block(hash)) => {
+                    state.blocks.push((height, hash))
+                }
                 (_, EotsValue::Final(h)) => state.recorded_final = h,
                 (_, EotsValue::Checkpointed(h)) => state.checkpointed = h,
                 (EotsKey::EvidenceCarried(pk), EotsValue::Carried) => {

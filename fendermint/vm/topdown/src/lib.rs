@@ -7,10 +7,10 @@ mod finality;
 pub mod sync;
 
 pub mod convert;
+pub mod eots;
 pub mod proxy;
 mod toggle;
 pub mod voting;
-pub mod eots;
 
 pub mod observe;
 

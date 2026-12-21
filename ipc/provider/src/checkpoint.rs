@@ -240,22 +240,20 @@ impl BottomUpCheckpointManager {
                     let height = event.height;
                     let hash = bundle.checkpoint.block_hash.clone();
 
-                    let result = Self::submit_checkpoint(
-                        parent_handler_clone,
-                        submitter,
-                        bundle,
-                        event,
-                    )
-                    .await
-                    .inspect(|_| {
-                        emit(CheckpointSubmitted {
-                            height,
-                            hash: HexEncodableBlockHash(hash),
-                        });
-                    })
-                    .inspect_err(|err| {
-                        tracing::warn!("Fail to submit checkpoint at height {height}: {err}");
-                    });
+                    let result =
+                        Self::submit_checkpoint(parent_handler_clone, submitter, bundle, event)
+                            .await
+                            .inspect(|_| {
+                                emit(CheckpointSubmitted {
+                                    height,
+                                    hash: HexEncodableBlockHash(hash),
+                                });
+                            })
+                            .inspect_err(|err| {
+                                tracing::warn!(
+                                    "Fail to submit checkpoint at height {height}: {err}"
+                                );
+                            });
 
                     drop(submission_permit);
                     result
@@ -281,19 +279,17 @@ impl BottomUpCheckpointManager {
     ) -> Result<(), anyhow::Error> {
         // sanity checks and debug logs
         if bundle.checkpoint.subnet_id.parent_network_type() == Some(NetworkType::Btc) {
-            if bundle.bitcoin_signatures == None {
+            if bundle.bitcoin_signatures.is_none() {
                 tracing::debug!(
                     "parent subnet is bitcoin but bitcoin signatures were not found for checkpoint at height {}",
                     event.height
                 );
             }
-        } else {
-            if bundle.bitcoin_signatures != None {
-                tracing::debug!(
-                    "parent subnet is evm but bitcoin signatures were found for checkpoint at height {}",
-                    event.height
-                );
-            }
+        } else if bundle.bitcoin_signatures.is_some() {
+            tracing::debug!(
+                "parent subnet is evm but bitcoin signatures were found for checkpoint at height {}",
+                event.height
+            );
         };
 
         let epoch = parent_handler

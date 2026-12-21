@@ -1430,7 +1430,7 @@ impl BottomUpCheckpointRelayer for EthSubnetManager {
         signatories: Vec<Address>,
         bitcoin_signatures: Option<BitcoinCheckpointSignatureQuorum>,
     ) -> anyhow::Result<ChainEpoch> {
-        if bitcoin_signatures != None {
+        if bitcoin_signatures.is_some() {
             return Err(anyhow!(
                 "Submitting checkpoint on an EVM subnet does not need bitcoin_signatures"
             ));

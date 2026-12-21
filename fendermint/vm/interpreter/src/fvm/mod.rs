@@ -5,10 +5,10 @@ mod broadcast;
 mod check;
 mod checkpoint;
 mod exec;
-mod reward_mint;
 mod externs;
 pub mod observe;
 mod query;
+mod reward_mint;
 pub mod state;
 pub mod store;
 pub mod upgrades;
@@ -127,6 +127,7 @@ where
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_for_bitcoin_parent(
         client: C,
         validator_ctx: Option<ValidatorContext<C>>,
@@ -153,7 +154,10 @@ where
         }
     }
 
-    pub fn with_eots_tally(mut self, tally: Option<fendermint_vm_topdown::eots::EotsTally>) -> Self {
+    pub fn with_eots_tally(
+        mut self,
+        tally: Option<fendermint_vm_topdown::eots::EotsTally>,
+    ) -> Self {
         self.eots_tally = tally;
         self
     }

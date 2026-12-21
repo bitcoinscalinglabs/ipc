@@ -471,6 +471,7 @@ where
 }
 
 /// Submits the signatures of `to_sign` once subnet block `block_height` is committed.
+#[allow(clippy::too_many_arguments)]
 pub async fn broadcast_signatures<C, DB>(
     client: &C,
     validator_ctx: &ValidatorContext<C>,
@@ -486,9 +487,13 @@ where
     DB: Blockstore + Send + Sync + Clone + 'static,
 {
     // Make sure that the state the checkpoints were read from is in the ledger.
-    wait_for_commit(client, block_height, validator_ctx.broadcaster.retry_delay())
-        .await
-        .context("failed to wait for commit")?;
+    wait_for_commit(
+        client,
+        block_height,
+        validator_ctx.broadcaster.retry_delay(),
+    )
+    .await
+    .context("failed to wait for commit")?;
 
     for cp in to_sign {
         let height = cp.checkpoint.block_height.as_u64();

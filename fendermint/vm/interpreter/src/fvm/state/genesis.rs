@@ -130,6 +130,7 @@ where
     /// Instantiate the execution state, once the basic genesis parameters are known.
     ///
     /// This must be called before we try to instantiate any EVM actors in genesis.
+    #[allow(clippy::too_many_arguments)]
     pub fn init_exec_state(
         &mut self,
         timestamp: Timestamp,

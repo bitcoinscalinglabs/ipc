@@ -76,7 +76,7 @@ where
 
     if reward_state
         .last_minted_snapshot
-        .map_or(false, |last| snapshot <= last)
+        .is_some_and(|last| snapshot <= last)
     {
         tracing::info!(
             snapshot = snapshot,

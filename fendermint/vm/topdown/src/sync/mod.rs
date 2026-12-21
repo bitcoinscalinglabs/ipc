@@ -141,7 +141,10 @@ where
 
         vote_tally.set_finalized(finality.height, finality.block_hash.clone(), None, None)?;
 
-        tracing::debug!(validators_len = power_table.len(), "initializing vote tally power table");
+        tracing::debug!(
+            validators_len = power_table.len(),
+            "initializing vote tally power table"
+        );
 
         vote_tally.set_power_table(power_table.clone())?;
         Ok(())

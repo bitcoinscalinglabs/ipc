@@ -26,9 +26,9 @@ use fendermint_vm_core::Timestamp;
 use fendermint_vm_genesis::ipc::{GatewayParams, IpcParams};
 use fendermint_vm_genesis::{Account, Actor, ActorMeta, Genesis, PermissionMode, SignerAddr};
 use fendermint_vm_interpreter::fvm::store::memory::MemoryBlockstore;
-use ipc_api::subnet_id::SubnetID;
 use fendermint_vm_interpreter::fvm::upgrades::{Upgrade, UpgradeScheduler};
 use fendermint_vm_interpreter::fvm::FvmMessageInterpreter;
+use ipc_api::subnet_id::SubnetID;
 
 // returns a seeded secret key which is guaranteed to be the same every time
 fn my_secret_key() -> SecretKey {
@@ -196,14 +196,8 @@ async fn test_applying_upgrades() {
         )
         .unwrap();
 
-    let interpreter: FvmMessageInterpreter<MemoryBlockstore, _> = FvmMessageInterpreter::new(
-        NeverCallClient,
-        None,
-        1.05,
-        1.05,
-        false,
-        upgrade_scheduler,
-    );
+    let interpreter: FvmMessageInterpreter<MemoryBlockstore, _> =
+        FvmMessageInterpreter::new(NeverCallClient, None, 1.05, 1.05, false, upgrade_scheduler);
 
     let subnet_id = SubnetID::new_root(
         fendermint_vm_core::chainid::from_str_hashed(CHAIN_NAME)

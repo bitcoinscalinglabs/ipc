@@ -252,7 +252,8 @@ fn a_vote_at_or_below_the_recorded_subnet_final_height_is_refused() {
 fn power_tables_superseded_at_the_subnet_final_height_are_deleted() {
     let (k1, k2) = (key(1), key(2));
     let t = tally(&[(k1.clone(), 1)]);
-    t.set_power_table(5, vec![(k1, 1), (k2.clone(), 1)]).unwrap();
+    t.set_power_table(5, vec![(k1, 1), (k2.clone(), 1)])
+        .unwrap();
     t.set_power_table(8, vec![(k2, 1)]).unwrap();
     // The table of 5 is in force at 7, the first height above the subnet final height
     t.set_recorded_final(6).unwrap();
@@ -527,11 +528,13 @@ fn carried_votes_sizes_stay_under_the_limit_for_350_members() {
     assert!(350 * vote_size(&vote) * 2 <= MAX_CARRIED_BYTES);
 }
 
-/// The recorded EOTS keys (validator x-only key, EOTS key, commitment, Bitcoin
-/// height), and the checkpoint it answers with.
+/// A recorded EOTS key: validator x-only key, EOTS key, commitment, Bitcoin height.
+type RecordedKey = ([u8; 32], [u8; 32], Option<EotsNonceCommitment>, u64);
+
+/// The recorded EOTS keys, and the checkpoint it answers with.
 #[derive(Default)]
 struct FakeMonitor {
-    keys: Vec<([u8; 32], [u8; 32], Option<EotsNonceCommitment>, u64)>,
+    keys: Vec<RecordedKey>,
     checkpoint: Option<(u64, [u8; 32])>,
 }
 
@@ -1261,11 +1264,12 @@ async fn a_vote_kept_before_the_first_read_waits_for_its_commitment_when_that_re
     let vote = vote_of(&t, &k, &s, 5, block(5));
     assert_eq!(t.add_vote(vote.clone(), None), Ok(VoteOutcome::Pending));
     t.read_monitor().await.unwrap();
-    let inner = t.lock();
-    assert!(inner.pending.wrong_key.is_empty());
-    assert_eq!(inner.pending.uncommitted.len(), 1);
-    assert!(inner.votes.get(&5).is_none());
-    drop(inner);
+    {
+        let inner = t.lock();
+        assert!(inner.pending.wrong_key.is_empty());
+        assert_eq!(inner.pending.uncommitted.len(), 1);
+        assert!(!inner.votes.contains_key(&5));
+    }
     assert!(t.store.load().unwrap().votes.is_empty());
     processed.store(101, Ordering::SeqCst);
     t.read_monitor().await.unwrap();
@@ -1386,7 +1390,7 @@ async fn at_most_256_votes_failing_the_key_check_are_kept_per_validator_before_t
     for h in 1..=256 {
         assert!(inner.votes[&h].contains_key(&s1[0].pk_eots));
     }
-    assert!(inner.votes.get(&257).is_none());
+    assert!(!inner.votes.contains_key(&257));
     assert_eq!(inner.votes[&5][&s2.pk_eots], [v2]);
     drop(inner);
     assert_eq!(t.store.load().unwrap().votes.len(), 257);
@@ -1448,7 +1452,7 @@ async fn the_votes_of_the_lowest_256_heights_waiting_for_their_commitment_are_ke
     for h in 1..=256 {
         assert!(inner.votes[&h].contains_key(&s1[0].pk_eots));
     }
-    assert!(inner.votes.get(&257).is_none());
+    assert!(!inner.votes.contains_key(&257));
     assert_eq!(inner.votes[&5][&s2.pk_eots], [v2]);
     drop(inner);
     assert_eq!(t.store.load().unwrap().votes.len(), 257);

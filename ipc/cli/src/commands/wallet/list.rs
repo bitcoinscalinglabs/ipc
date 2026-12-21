@@ -60,20 +60,20 @@ impl CommandLineHandler for WalletList {
                 let addresses = wallet.read().unwrap().list()?;
                 for address in addresses.iter() {
                     let key_info = wallet.read().unwrap().get(address)?.unwrap();
-                    let sk =
-                        match ipc_wallet::parse_and_validate_secret_key(&key_info.private_key()) {
-                            Ok(sk) => sk,
-                            Err(_) => {
-                                log::trace!("Ingored non-bitcoin-compatible key");
-                                continue;
-                            }
-                        };
+                    let sk = match ipc_wallet::parse_and_validate_secret_key(key_info.private_key())
+                    {
+                        Ok(sk) => sk,
+                        Err(_) => {
+                            log::trace!("Ingored non-bitcoin-compatible key");
+                            continue;
+                        }
+                    };
 
                     let pub_key =
                         hex::encode(libsecp256k1::PublicKey::from_secret_key(&sk).serialize())
                             .to_string();
                     let x_only_pub_key =
-                        hex::encode(ipc_wallet::get_xonly_public_key_serialized(&sk)?.to_vec());
+                        hex::encode(&ipc_wallet::get_xonly_public_key_serialized(&sk)?);
 
                     println!("Address: {}", address);
                     println!("\tSecret key: {}", hex::encode(sk.serialize()));

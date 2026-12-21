@@ -62,7 +62,7 @@ impl SubnetID {
     // New constructor for Bitcoin networks
     pub fn new_btc(network_id: u64, btc_id: &str) -> Result<Self, Error> {
         // Convert Bitcoin address to bytes
-        let btc_bytes = hex::decode(&btc_id).map_err(|_| {
+        let btc_bytes = hex::decode(btc_id).map_err(|_| {
             Error::InvalidID(
                 btc_id.to_string(),
                 "Bitcoin subnet child is not a valid hex".to_string(),

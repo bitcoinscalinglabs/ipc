@@ -286,7 +286,10 @@ impl BtcSubnetManager {
         subnet_id: &SubnetID,
     ) -> Result<Vec<ipc_api::eots::UnslashableOutput>> {
         let result = self
-            .rpc_call("getunslashableoutputs", json!({ "subnet_id": subnet_id.to_string() }))
+            .rpc_call(
+                "getunslashableoutputs",
+                json!({ "subnet_id": subnet_id.to_string() }),
+            )
             .await?;
         result
             .as_array()
@@ -294,7 +297,10 @@ impl BtcSubnetManager {
             .iter()
             .map(|o| {
                 Ok(ipc_api::eots::UnslashableOutput {
-                    txid: o["txid"].as_str().ok_or_else(|| anyhow!("txid"))?.to_string(),
+                    txid: o["txid"]
+                        .as_str()
+                        .ok_or_else(|| anyhow!("txid"))?
+                        .to_string(),
                     vout: o["vout"]
                         .as_u64()
                         .and_then(|v| u32::try_from(v).ok())
@@ -489,7 +495,7 @@ impl SubnetManager for BtcSubnetManager {
             .last()
             .ok_or_else(|| anyhow!("Newly created subnet must have a child in ID"))?;
 
-        Ok(new_child.clone())
+        Ok(*new_child)
     }
 
     async fn join_subnet(&self, params: JoinParams) -> Result<ChainEpoch> {
@@ -1073,11 +1079,10 @@ impl SubnetManager for BtcSubnetManager {
         tracing::debug!("btc manager get genesis info result: {result:#?}");
 
         // Check if subnet is bootstrapped
-        if result
+        if !result
             .get("bootstrapped")
             .and_then(Value::as_bool)
             .unwrap_or_default()
-            == false
         {
             return Err(anyhow!("Subnet not bootstrapped"));
         }
@@ -1176,11 +1181,15 @@ impl SubnetManager for BtcSubnetManager {
             .unwrap_or(false)
         {
             let activation_height = env::var("ACTIVATION_HEIGHT")
-                .map_err(|_| anyhow!("ACTIVATION_HEIGHT must be set when EMISSION_CHAIN_FEATURES=true"))?
+                .map_err(|_| {
+                    anyhow!("ACTIVATION_HEIGHT must be set when EMISSION_CHAIN_FEATURES=true")
+                })?
                 .parse::<u64>()
                 .map_err(|_| anyhow!("ACTIVATION_HEIGHT must be a valid u64"))?;
             let snapshot_length = env::var("SNAPSHOT_LENGTH")
-                .map_err(|_| anyhow!("SNAPSHOT_LENGTH must be set when EMISSION_CHAIN_FEATURES=true"))?
+                .map_err(|_| {
+                    anyhow!("SNAPSHOT_LENGTH must be set when EMISSION_CHAIN_FEATURES=true")
+                })?
                 .parse::<u64>()
                 .map_err(|_| anyhow!("SNAPSHOT_LENGTH must be a valid u64"))?;
             tracing::info!(
@@ -1512,7 +1521,7 @@ impl SubnetManager for BtcSubnetManager {
                     .as_array()
                     .ok_or_else(|| anyhow!("invalid collateral entry"))?;
                 let addr_str = arr
-                    .get(0)
+                    .first()
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow!("address not found"))?;
                 let amount = arr
@@ -2056,7 +2065,7 @@ impl TopDownFinalityQuery for BtcSubnetManager {
                 .and_then(Value::as_u64)
                 .ok_or_else(|| anyhow!("Field nonce not found in result"))?;
 
-            let btc_root_addr = Address::new_delegated(BTC_NAMESPACE, &vec![0; 20])?;
+            let btc_root_addr = Address::new_delegated(BTC_NAMESPACE, &[0; 20])?;
             let from_root =
                 IPCAddress::new(&SubnetID::new_root(subnet_id.root_id()), &btc_root_addr)?;
 
@@ -2487,7 +2496,7 @@ impl ValidatorRewarder for BtcSubnetManager {
 }
 
 fn get_validators_from_response(
-    committee: &Vec<Value>,
+    committee: &[Value],
     is_current_committee: bool,
 ) -> Result<Vec<(Address, ValidatorInfo)>> {
     let validators = committee
@@ -2701,11 +2710,6 @@ fn abi_decode_erc_supply_delta_msg(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_create_manager() {
-        assert!(true);
-    }
 
     fn test_subnet_id() -> SubnetID {
         // The EVM ABI roundtrip helpers require child addresses to be EAM-delegated

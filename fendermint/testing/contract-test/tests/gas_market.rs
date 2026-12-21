@@ -13,7 +13,6 @@ use fendermint_vm_actor_interface::system::SYSTEM_ACTOR_ADDR;
 use fendermint_vm_core::Timestamp;
 use fendermint_vm_genesis::ipc::{GatewayParams, IpcParams};
 use fendermint_vm_genesis::{Account, Actor, ActorMeta, Genesis, PermissionMode, SignerAddr};
-use ipc_api::subnet_id::SubnetID;
 use fendermint_vm_interpreter::fvm::store::memory::MemoryBlockstore;
 use fendermint_vm_interpreter::fvm::upgrades::{Upgrade, UpgradeScheduler};
 use fendermint_vm_interpreter::fvm::FvmMessageInterpreter;
@@ -24,6 +23,7 @@ use fvm_shared::bigint::Zero;
 use fvm_shared::econ::TokenAmount;
 use fvm_shared::message::Message;
 use fvm_shared::version::NetworkVersion;
+use ipc_api::subnet_id::SubnetID;
 use lazy_static::lazy_static;
 use rand::rngs::StdRng;
 use rand::SeedableRng;
@@ -54,14 +54,8 @@ async fn tester_with_upgrader(
 ) -> (Tester<I>, PublicKey) {
     let validator = rand_secret_key().public_key();
 
-    let interpreter: FvmMessageInterpreter<MemoryBlockstore, _> = FvmMessageInterpreter::new(
-        NeverCallClient,
-        None,
-        1.05,
-        1.05,
-        false,
-        upgrade_scheduler,
-    );
+    let interpreter: FvmMessageInterpreter<MemoryBlockstore, _> =
+        FvmMessageInterpreter::new(NeverCallClient, None, 1.05, 1.05, false, upgrade_scheduler);
 
     let subnet_id = SubnetID::new_root(
         fendermint_vm_core::chainid::from_str_hashed(CHAIN_NAME)

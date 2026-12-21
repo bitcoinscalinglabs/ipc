@@ -87,8 +87,14 @@ mod tests {
         let current = vec![w.clone()];
         let cache = ValidatorCache::from_validators(current.into_iter().chain(last)).unwrap();
 
-        assert_eq!(cache.get_validator(&id_of(&v)).unwrap(), *v.public_key.public_key());
-        assert_eq!(cache.get_validator(&id_of(&w)).unwrap(), *w.public_key.public_key());
+        assert_eq!(
+            cache.get_validator(&id_of(&v)).unwrap(),
+            *v.public_key.public_key()
+        );
+        assert_eq!(
+            cache.get_validator(&id_of(&w)).unwrap(),
+            *w.public_key.public_key()
+        );
         assert!(cache.get_validator(&id_of(&stranger)).is_err());
     }
 

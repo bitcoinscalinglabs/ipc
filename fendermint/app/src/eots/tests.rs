@@ -58,7 +58,9 @@ fn envelope_check_verifies_the_rebuilt_envelope() {
     assert!(check(&own));
     assert!(!envelope_check(SubnetID::new_root(8))(&own));
 
-    let changes: [(&str, fn(&mut ValidatorVote)); 15] = [
+    // A change of one field of the vote.
+    type VoteChange = fn(&mut ValidatorVote);
+    let changes: [(&str, VoteChange); 15] = [
         ("block hash", |v| v.vote.block_hash[0] ^= 1),
         ("height", |v| v.vote.height += 1),
         ("EOTS key", |v| v.vote.pk_eots[0] ^= 1),

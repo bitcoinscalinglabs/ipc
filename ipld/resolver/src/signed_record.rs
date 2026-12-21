@@ -135,7 +135,7 @@ fn encode_envelope(key: &[u8], payload_type: &[u8], payload: &[u8], signature: &
         .iter()
         .zip([key, payload_type, payload, signature])
     {
-        buf.push(field << 3 | 2);
+        buf.push((field << 3) | 2);
         put_varint(&mut buf, value.len());
         buf.extend_from_slice(value);
     }
@@ -151,7 +151,7 @@ fn envelope_signature(bytes: &[u8]) -> Vec<u8> {
         let Some(value) = bytes.get(pos..pos + len) else {
             break;
         };
-        if tag == usize::from(ENVELOPE_SIGNATURE_FIELD) << 3 | 2 {
+        if tag == (usize::from(ENVELOPE_SIGNATURE_FIELD) << 3) | 2 {
             return value.to_vec();
         }
         pos += len;
@@ -195,13 +195,17 @@ pub mod tests {
         signed_record2.into_record() == *signed_record.record()
     }
 
-    pub fn prop_from_parts<R>(signed_record: SignedRecord<R>, key: &libp2p::identity::PublicKey) -> bool
+    pub fn prop_from_parts<R>(
+        signed_record: SignedRecord<R>,
+        key: &libp2p::identity::PublicKey,
+    ) -> bool
     where
         R: Serialize + DeserializeOwned + Record + PartialEq + Clone,
     {
         let signature = signed_record.signature();
-        let rebuilt = SignedRecord::from_parts(key, signed_record.record().clone(), signature.clone())
-            .expect("the envelope rebuilds from its parts");
+        let rebuilt =
+            SignedRecord::from_parts(key, signed_record.record().clone(), signature.clone())
+                .expect("the envelope rebuilds from its parts");
         let mut tampered = signature.clone();
         tampered[0] ^= 1;
         rebuilt.record() == signed_record.record()
