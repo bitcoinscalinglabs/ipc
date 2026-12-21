@@ -142,6 +142,7 @@ pub(crate) struct WalletImportArgs {
 mod tests {
     use super::*;
     use clap::{Command, FromArgMatches};
+    use std::sync::{Arc, Mutex};
 
     fn parse(arguments: &[&str]) -> Result<WalletImportArgs, clap::Error> {
         let matches = WalletImportArgs::augment_args(Command::new("import"))
@@ -299,5 +300,113 @@ mod tests {
         for (name, arguments) in cases {
             assert!(parse(arguments).is_err(), "{name}");
         }
+    }
+
+    /// A provider that answers every call with `answer`; returns its URL and the calls it got.
+    fn provider_mock(answer: serde_json::Value) -> (url::Url, Arc<Mutex<Vec<serde_json::Value>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let handler = move |axum::Json(call): axum::Json<serde_json::Value>| {
+            let mut answer = answer.clone();
+            answer["id"] = call["id"].clone();
+            recorded.lock().unwrap().push(call);
+            async move { axum::Json(answer) }
+        };
+        let app = axum::Router::new().route("/", axum::routing::post(handler));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(
+            axum::Server::from_tcp(listener)
+                .unwrap()
+                .serve(app.into_make_service()),
+        );
+        (url.parse().unwrap(), calls)
+    }
+
+    /// The import of `eots.sk` and `eots.seed` in `dir`, given by paths relative to the current
+    /// directory, with a configuration whose parent subnet has its provider at `provider`.
+    async fn eots_import(
+        dir: &std::path::Path,
+        provider: url::Url,
+    ) -> (GlobalArguments, WalletImportArgs) {
+        use ipc_provider::config::subnet::{BTCSubnet, Subnet, SubnetConfig};
+        use ipc_provider::config::Config;
+        let child = fvm_shared::address::Address::new_delegated(10, &[1; 20]).unwrap();
+        let subnet = SubnetID::from_str(&format!("/b4/{child}")).unwrap();
+        let mut config = Config::new();
+        let wallets = dir.join("wallets");
+        std::fs::create_dir(&wallets).unwrap();
+        config.keystore_path = Some(wallets.display().to_string());
+        config.add_subnet(Subnet {
+            id: subnet.parent().unwrap(),
+            config: SubnetConfig::Btc(BTCSubnet {
+                provider_http: provider,
+                provider_timeout: Some(std::time::Duration::from_secs(2)),
+                auth_token: None,
+            }),
+        });
+        let config_path = dir.join("config.toml");
+        config.write_to_file_async(&config_path).await.unwrap();
+        let key = dir.join("eots.sk");
+        let seed = dir.join("eots.seed");
+        std::fs::write(&key, format!("{:064x}", 2)).unwrap();
+        std::fs::write(&seed, "03".repeat(32)).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let relative =
+            |path: &std::path::Path| path.strip_prefix(&cwd).unwrap().display().to_string();
+        (
+            GlobalArguments {
+                config_path: Some(config_path.display().to_string()),
+                _network: fvm_shared::address::Network::Testnet,
+                __network: None,
+            },
+            WalletImportArgs {
+                wallet_type: "eots".into(),
+                path: Some(relative(&key)),
+                private_key: None,
+                subnet: Some(subnet.to_string()),
+                nonce_seed_path: Some(relative(&seed)),
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn eots_key_import_sends_the_absolute_paths_to_the_provider() {
+        let dir = tempfile::TempDir::new_in(std::env::current_dir().unwrap()).unwrap();
+        let (url, calls) = provider_mock(serde_json::json!({"jsonrpc": "2.0", "result": {
+            "pk_eots": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+        }}));
+        let (global, args) = eots_import(dir.path(), url).await;
+
+        WalletImport::handle(&global, &args).await.unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["method"], "importeotskey");
+        assert_eq!(
+            calls[0]["params"]["subnet_id"],
+            args.subnet.as_deref().unwrap()
+        );
+        for (field, name) in [("path", "eots.sk"), ("nonce_seed_path", "eots.seed")] {
+            let sent = std::path::Path::new(calls[0]["params"][field].as_str().unwrap());
+            assert!(sent.is_absolute());
+            assert_eq!(sent, dir.path().join(name).canonicalize().unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn eots_key_import_fails_when_the_provider_refuses_it() {
+        let dir = tempfile::TempDir::new_in(std::env::current_dir().unwrap()).unwrap();
+        let (url, calls) = provider_mock(serde_json::json!({"jsonrpc": "2.0", "error": {
+            "code": -32602, "message": "EOTS key already held for this subnet"
+        }}));
+        let (global, args) = eots_import(dir.path(), url).await;
+
+        let result = WalletImport::handle(&global, &args).await;
+
+        assert!(result.is_err());
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["method"], "importeotskey");
     }
 }

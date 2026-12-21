@@ -156,4 +156,27 @@ mod tests {
             assert!(Command::try_parse_from(args).is_err());
         }
     }
+
+    #[test]
+    fn join_ue_eots_nonce_range_defaults_to_start_1_and_count_100000() {
+        for (extra, expected) in [
+            (vec![], (1, 100_000)),
+            (vec!["--eots-nonce-start", "19"], (19, 100_000)),
+            (vec!["--eots-nonce-count", "7"], (1, 7)),
+            (
+                vec!["--eots-nonce-start", "19", "--eots-nonce-count", "7"],
+                (19, 7),
+            ),
+        ] {
+            let mut args = arguments();
+            args.extend(extra.into_iter().map(String::from));
+
+            let parsed = Command::try_parse_from(args).unwrap();
+
+            assert_eq!(
+                (parsed.args.eots_nonce_start, parsed.args.eots_nonce_count),
+                expected
+            );
+        }
+    }
 }
