@@ -2610,22 +2610,24 @@ mod tests {
 
     #[test]
     fn gen_checkpoint_psbt_params_hold_the_parent_finalities() {
-        let params = gen_checkpoint_psbt_params(
-            &test_subnet_id(),
-            checkpoint_at_30(0),
-            vec![],
-            1090,
-            Some(1089),
-        )
-        .unwrap();
-        assert_eq!(params["parent_finality_height"], 1090);
-        assert_eq!(params["previous_parent_finality_height"], 1089);
         // The first checkpoint has no previous checkpoint
-        let first =
-            gen_checkpoint_psbt_params(&test_subnet_id(), checkpoint_at_30(0), vec![], 999, None)
-                .unwrap();
-        assert_eq!(first["parent_finality_height"], 999);
-        assert_eq!(first["previous_parent_finality_height"], Value::Null);
+        for (p_h, previous) in [
+            (1090, Some(1089)),
+            (999, None),
+            (1150, Some(1099)),
+            (1150, Some(1100)),
+        ] {
+            let params = gen_checkpoint_psbt_params(
+                &test_subnet_id(),
+                checkpoint_at_30(0),
+                vec![],
+                p_h,
+                previous,
+            )
+            .unwrap();
+            assert_eq!(params["parent_finality_height"], p_h);
+            assert_eq!(params["previous_parent_finality_height"], json!(previous));
+        }
     }
 
     #[test]
@@ -2725,16 +2727,14 @@ mod tests {
         assert_eq!(decoded.children().len(), subnet.children().len());
     }
 
+    /// The requests a provider mock received, but `getconfirmedcount`, each with the time it
+    /// arrived.
+    type Requests = std::sync::Arc<std::sync::Mutex<Vec<(std::time::Instant, Value)>>>;
+
     /// A manager whose provider answers `getconfirmedcount` with 7, and every other method with
     /// the error of a monitor that has not processed the Bitcoin height for its first `behind`
-    /// calls, then with `answer`. Also returns the number of those calls.
-    fn provider_mock(
-        behind: usize,
-        answer: Value,
-    ) -> (
-        BtcSubnetManager,
-        std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    ) {
+    /// calls, then with `answer`. Also returns the requests of those calls.
+    fn provider_mock(behind: usize, answer: Value) -> (BtcSubnetManager, Requests) {
         slow_provider_mock(behind, answer, std::time::Duration::ZERO)
     }
 
@@ -2743,18 +2743,16 @@ mod tests {
         behind: usize,
         answer: Value,
         delay: std::time::Duration,
-    ) -> (
-        BtcSubnetManager,
-        std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    ) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let calls = std::sync::Arc::new(AtomicUsize::new(0));
-        let counted = calls.clone();
+    ) -> (BtcSubnetManager, Requests) {
+        let requests = Requests::default();
+        let recorded = requests.clone();
         let handler = move |axum::Json(request): axum::Json<Value>| {
             let call = if request["method"] == "getconfirmedcount" {
                 None
             } else {
-                Some(counted.fetch_add(1, Ordering::SeqCst))
+                let mut recorded = recorded.lock().unwrap();
+                recorded.push((std::time::Instant::now(), request));
+                Some(recorded.len() - 1)
             };
             let answer = answer.clone();
             async move {
@@ -2789,11 +2787,24 @@ mod tests {
                 auth_token: None,
             }),
         };
-        (BtcSubnetManager::new(&subnet).unwrap(), calls)
+        (BtcSubnetManager::new(&subnet).unwrap(), requests)
     }
 
-    fn calls(counter: &std::sync::atomic::AtomicUsize) -> usize {
-        counter.load(std::sync::atomic::Ordering::SeqCst)
+    fn calls(requests: &Requests) -> usize {
+        requests.lock().unwrap().len()
+    }
+
+    /// The requests came about one second apart.
+    fn assert_once_a_second(requests: &Requests, method: &str) {
+        let requests = requests.lock().unwrap();
+        for pair in requests.windows(2) {
+            let interval = pair[1].0.duration_since(pair[0].0);
+            assert!(
+                (std::time::Duration::from_secs(1)..std::time::Duration::from_millis(1_250))
+                    .contains(&interval),
+                "{method}: {interval:?}"
+            );
+        }
     }
 
     fn exit_answer() -> Value {
@@ -2803,7 +2814,7 @@ mod tests {
     #[tokio::test]
     async fn transactions_are_retried_while_the_monitor_is_behind() {
         // Every provider method that sends a Bitcoin transaction
-        for method in [
+        let methods = [
             "createsubnet",
             "joinsubnet",
             "fundsubnet",
@@ -2811,12 +2822,20 @@ mod tests {
             "unstakecollateral",
             "unstakeue",
             "killsubnet",
-        ] {
+        ];
+        futures_util::future::join_all(methods.map(|method| async move {
             let (manager, requests) =
                 provider_mock(2, json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
-            manager.rpc_call(method, json!({})).await.unwrap();
+            let params = json!({"request_marker": method});
+            manager.rpc_call(method, params.clone()).await.unwrap();
             assert_eq!(calls(&requests), 3, "{method}");
-        }
+            assert_once_a_second(&requests, method);
+            for (_, request) in requests.lock().unwrap().iter() {
+                assert_eq!(request["method"], method);
+                assert_eq!(request["params"], params);
+            }
+        }))
+        .await;
 
         let (manager, joins) = provider_mock(
             2,
@@ -2831,17 +2850,8 @@ mod tests {
             epochs: Some(2),
             eots_nonces: None,
         };
-        assert_eq!(manager.join_subnet(JoinParams::Btc(join)).await.unwrap(), 7);
-        assert_eq!(calls(&joins), 3);
-
-        let (manager, exits) = provider_mock(2, exit_answer());
-        assert_eq!(
-            manager.unstake_ue(test_subnet_id()).await.unwrap().amount,
-            5
-        );
-        assert_eq!(calls(&exits), 3);
-
-        let (manager, deposits) = provider_mock(
+        let (manager_exit, exits) = provider_mock(2, exit_answer());
+        let (manager_fund, deposits) = provider_mock(
             2,
             json!({"jsonrpc": "2.0", "id": 1, "result": {"txid": "ab"}}),
         );
@@ -2850,33 +2860,67 @@ mod tests {
             dst_address: Address::new_delegated(10, &[7u8; 20]).unwrap(),
             amount: TokenAmount::from_whole(1),
         };
-        assert_eq!(manager.fund(FundParams::Btc(deposit)).await.unwrap(), 7);
+        let (joined, exited, funded) = tokio::join!(
+            manager.join_subnet(JoinParams::Btc(join)),
+            manager_exit.unstake_ue(test_subnet_id()),
+            manager_fund.fund(FundParams::Btc(deposit)),
+        );
+        assert_eq!(joined.unwrap(), 7);
+        assert_eq!(calls(&joins), 3);
+        assert_eq!(exited.unwrap().amount, 5);
+        assert_eq!(calls(&exits), 3);
+        assert_eq!(funded.unwrap(), 7);
         assert_eq!(calls(&deposits), 3);
     }
 
     /// In real time: the deadline cuts a request in flight, which a paused clock skips to.
     #[tokio::test]
-    async fn an_exit_returns_the_error_after_thirty_seconds_of_a_monitor_behind() {
-        let (manager, exits) = provider_mock(usize::MAX, exit_answer());
-        // A provider that answers after 7 seconds
-        let (slow_manager, _) =
-            slow_provider_mock(usize::MAX, exit_answer(), std::time::Duration::from_secs(7));
+    async fn a_transaction_is_retried_until_thirty_seconds_after_its_first_request() {
+        use std::time::Duration;
+        // (refusals before the answer, delay of each answer)
+        let cases = [
+            (29, Duration::ZERO),
+            (usize::MAX, Duration::ZERO),
+            (usize::MAX, Duration::from_secs(7)),
+        ];
         let start = tokio::time::Instant::now();
-        let elapsed = |error: anyhow::Error| {
-            assert!(error.to_string().contains("code=-32004"), "{error}");
-            start.elapsed()
-        };
+        let outcomes = futures_util::future::join_all(cases.map(|(behind, delay)| async move {
+            let (manager, requests) = slow_provider_mock(behind, exit_answer(), delay);
+            let result = manager.unstake_ue(test_subnet_id()).await;
+            (behind, delay, result, start.elapsed(), requests)
+        }))
+        .await;
 
-        let (fast, slow) = tokio::join!(
-            async { elapsed(manager.unstake_ue(test_subnet_id()).await.unwrap_err()) },
-            async { elapsed(slow_manager.unstake_ue(test_subnet_id()).await.unwrap_err()) },
-        );
-
-        // The first call and about one retry a second
-        assert!(calls(&exits) >= 25, "{}", calls(&exits));
-        for elapsed in [fast, slow] {
-            assert!(elapsed >= std::time::Duration::from_secs(30), "{elapsed:?}");
-            assert!(elapsed < std::time::Duration::from_secs(31), "{elapsed:?}");
+        for (behind, delay, result, elapsed, requests) in outcomes {
+            let case = format!("{behind} refusals, answers after {delay:?}");
+            let first = requests.lock().unwrap()[0].0;
+            let last = requests.lock().unwrap().last().unwrap().0;
+            if delay.is_zero() {
+                assert_once_a_second(&requests, &case);
+            }
+            if behind < usize::MAX {
+                // The 30th request, just before 30 seconds, is answered
+                assert_eq!(result.unwrap().amount, 5, "{case}");
+                assert_eq!(calls(&requests), 30, "{case}");
+                let span = last.duration_since(first);
+                assert!(
+                    (Duration::from_secs(29)..Duration::from_secs(30)).contains(&span),
+                    "{case}: {span:?}"
+                );
+                continue;
+            }
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("code=-32004"), "{case}: {error}");
+            assert!(elapsed >= Duration::from_secs(30), "{case}: {elapsed:?}");
+            assert!(elapsed < Duration::from_secs(31), "{case}: {elapsed:?}");
+            if delay.is_zero() {
+                // The first call and one retry a second
+                assert!((30..=31).contains(&calls(&requests)), "{case}");
+                assert!(
+                    last.duration_since(first) < Duration::from_millis(30_250),
+                    "{case}"
+                );
+            }
         }
     }
 
@@ -2890,7 +2934,12 @@ mod tests {
         assert!(error.to_string().contains("code=-32602"), "{error}");
         assert_eq!(calls(&exits), 1);
 
-        for method in ["gencheckpointpsbt", "getsubnetcheckpoint", "geteotsrecords"] {
+        for method in [
+            "gencheckpointpsbt",
+            "getsubnetcheckpoint",
+            "geteotsrecords",
+            "getblockcount",
+        ] {
             let (manager, queries) = provider_mock(usize::MAX, exit_answer());
             let error = manager.rpc_call(method, json!({})).await.unwrap_err();
             assert!(error.to_string().contains("code=-32004"), "{error}");
