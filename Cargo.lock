@@ -5472,6 +5472,7 @@ dependencies = [
  "anyhow",
  "async-channel 1.9.0",
  "async-trait",
+ "axum",
  "base64 0.21.7",
  "bytes",
  "cid",

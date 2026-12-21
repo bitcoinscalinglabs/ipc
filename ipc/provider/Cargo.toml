@@ -59,3 +59,5 @@ prometheus = { workspace = true }
 tempfile = { workspace = true }
 hex = { workspace = true }
 indoc = "2.0.0"
+axum = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
