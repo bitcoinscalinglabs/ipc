@@ -413,17 +413,13 @@ where
     /// The parent finality in the state stored at `height`: an error when the state history no
     /// longer holds that state.
     fn parent_finality_at(&self, height: BlockHeight) -> Result<BlockHeight> {
-        let state_params = state_params_in_history(&self.state_hist, &self.db.read(), height)?;
-        let mut state = FvmExecState::new(
-            ReadOnlyBlockstore::new(self.state_store.clone()),
+        parent_finality_in_history(
+            &self.state_hist,
+            &self.db.read(),
+            self.state_store.clone(),
             self.multi_engine.as_ref(),
-            height as ChainEpoch,
-            state_params,
+            height,
         )
-        .context("error creating execution state")?;
-        Ok(GatewayCaller::default()
-            .get_latest_parent_finality(&mut state)?
-            .height)
     }
 
     /// Check whether the state has been initialized by genesis.
@@ -1301,11 +1297,118 @@ where
         .ok_or_else(|| anyhow!("the state history holds no state at height {height}"))
 }
 
+/// The parent finality in the state stored at `height`: an error when the state history no longer
+/// holds that state.
+fn parent_finality_in_history<S, SS>(
+    state_hist: &KVCollection<S, BlockHeight, FvmStateParams>,
+    tx: &impl KVRead<S>,
+    state_store: SS,
+    multi_engine: &MultiEngine,
+    height: BlockHeight,
+) -> Result<BlockHeight>
+where
+    S: KVStore + Encode<BlockHeight> + Codec<FvmStateParams>,
+    SS: Blockstore + Clone + 'static,
+{
+    let state_params = state_params_in_history(state_hist, tx, height)?;
+    let mut state = FvmExecState::new(
+        ReadOnlyBlockstore::new(state_store),
+        multi_engine,
+        height as ChainEpoch,
+        state_params,
+    )
+    .context("error creating execution state")?;
+    Ok(GatewayCaller::default()
+        .get_latest_parent_finality(&mut state)?
+        .height)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::AppStore;
     use fendermint_storage::im::InMemoryBackend;
+    use fendermint_vm_genesis::ipc::{GatewayParams, IpcParams};
+    use fendermint_vm_genesis::{Genesis, PermissionMode};
+    use fendermint_vm_topdown::IPCParentFinality;
+    use ipc_api::subnet_id::SubnetID;
+
+    /// Distinct parent finalities committed in successive subnet blocks give distinct answers by
+    /// height, and a height missing from the state history is an error.
+    #[tokio::test]
+    async fn the_parent_finality_is_read_from_the_state_at_the_query_height() {
+        let subnet_id = SubnetID::new_root(
+            fendermint_vm_core::chainid::from_str_hashed("parent-finality")
+                .unwrap()
+                .into(),
+        );
+        let genesis = Genesis {
+            chain_name: "parent-finality".to_string(),
+            chain_id: None,
+            timestamp: Timestamp(0),
+            network_version: NetworkVersion::V21,
+            base_fee: TokenAmount::zero(),
+            power_scale: 0,
+            validators: Vec::new(),
+            accounts: Vec::new(),
+            eam_permission_mode: PermissionMode::Unrestricted,
+            ipc: Some(IpcParams {
+                gateway: GatewayParams {
+                    subnet_id: subnet_id.clone(),
+                    bottom_up_check_period: 1,
+                    majority_percentage: 67,
+                    active_validators_limit: 100,
+                },
+                reward: None,
+                ipc_btc_emission_subnet: subnet_id,
+            }),
+        };
+        let (state, out, store) = fendermint_contract_test::create_test_exec_state(genesis)
+            .await
+            .unwrap();
+        let (state_root, _, _) = state.commit().unwrap();
+        let mut params = FvmStateParams {
+            state_root,
+            timestamp: out.timestamp,
+            network_version: out.network_version,
+            base_fee: out.base_fee,
+            circ_supply: out.circ_supply,
+            chain_id: out.chain_id.into(),
+            power_scale: out.power_scale,
+            app_version: 0,
+            consensus_params: None,
+            reward_state: out.reward_state,
+        };
+        let engine = MultiEngine::new(1);
+        let db = InMemoryBackend::<AppStore>::default();
+        let state_hist =
+            KVCollection::<AppStore, BlockHeight, FvmStateParams>::new("state_hist".to_string());
+
+        // The state after subnet block `h` is stored at `h + 1`
+        for (h, parent_finality) in [(10, 1000), (11, 1001), (12, 1003)] {
+            let mut state =
+                FvmExecState::new(store.clone(), &engine, h as ChainEpoch, params.clone()).unwrap();
+            let finality = IPCParentFinality {
+                height: parent_finality,
+                block_hash: vec![0; 32],
+            };
+            GatewayCaller::default()
+                .commit_parent_finality(&mut state, finality)
+                .unwrap();
+            params.state_root = state.commit().unwrap().0;
+            db.with_write(|tx| state_hist.put(tx, &(h + 1), &params))
+                .unwrap();
+        }
+
+        let at = |height| {
+            parent_finality_in_history(&state_hist, &db.read(), store.clone(), &engine, height)
+        };
+        assert_eq!(at(11).unwrap(), 1000);
+        assert_eq!(at(12).unwrap(), 1001);
+        assert_eq!(at(13).unwrap(), 1003);
+        assert!(at(10).is_err());
+        assert!(at(14).is_err());
+    }
 
     /// A state that the state history no longer holds is an error, not the latest state.
     #[test]

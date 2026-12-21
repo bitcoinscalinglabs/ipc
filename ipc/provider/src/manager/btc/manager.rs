@@ -55,10 +55,19 @@ use num_traits::Zero;
 
 /// JSON-RPC error code for a Bitcoin height that the monitor has not processed
 const MONITOR_BEHIND: i64 = -32004;
-/// Methods that build a transaction, requested again while the answer is `MONITOR_BEHIND`
-const RETRIED_METHODS: [&str; 3] = ["joinsubnet", "unstakeue", "fundsubnet"];
-/// Retries of a transaction, one a second
-const MAX_RETRIES: u32 = 30;
+/// Methods that send a Bitcoin transaction, requested again while the answer is `MONITOR_BEHIND`
+const RETRIED_METHODS: [&str; 7] = [
+    "createsubnet",
+    "joinsubnet",
+    "fundsubnet",
+    "stakecollateral",
+    "unstakecollateral",
+    "unstakeue",
+    "killsubnet",
+];
+/// The time from the first request of a transaction after which a refusal for a monitor behind
+/// the tip is returned
+const RETRY_TIME: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct BtcSubnetManager {
@@ -102,6 +111,23 @@ impl BtcSubnetManager {
         })
     }
 
+    /// Sends a JSON-RPC request and returns the response.
+    async fn post(&self, method: &str, body: &Value) -> Result<Value> {
+        let resp = self
+            .client
+            .post(self.rpc_url.clone())
+            .json(body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "{method} request failed with status: {}",
+                resp.status()
+            ));
+        }
+        Ok(resp.json::<Value>().await?)
+    }
+
     /// Calls a JSON-RPC method and returns its `result`, or the error. A transaction that the
     /// provider refuses while its monitor has not processed the Bitcoin block at
     /// `tip − CONFIRMATIONS` is requested again once a second, for at most 30 seconds.
@@ -112,36 +138,25 @@ impl BtcSubnetManager {
             "id": 1,
             "params": params,
         });
-        let mut retries = 0;
-        let data = loop {
-            let resp = self
-                .client
-                .post(self.rpc_url.clone())
-                .json(&body)
-                .send()
-                .await?;
-            if !resp.status().is_success() {
-                return Err(anyhow!(
-                    "{method} request failed with status: {}",
-                    resp.status()
-                ));
-            }
-            let data = resp.json::<Value>().await?;
-            let monitor_behind = data
+        let deadline = tokio::time::Instant::now() + RETRY_TIME;
+        let mut data = self.post(method, &body).await?;
+        while RETRIED_METHODS.contains(&method)
+            && data
                 .get("error")
                 .and_then(|e| e.get("code"))
                 .and_then(Value::as_i64)
-                == Some(MONITOR_BEHIND);
-            if monitor_behind && RETRIED_METHODS.contains(&method) && retries < MAX_RETRIES {
-                retries += 1;
-                tracing::info!(
-                    "{method}: the provider's monitor is behind the Bitcoin tip, retry {retries}"
-                );
+                == Some(MONITOR_BEHIND)
+        {
+            tracing::info!("{method}: the provider's monitor is behind the Bitcoin tip, retrying");
+            let retry = async {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                continue;
+                self.post(method, &body).await
+            };
+            match tokio::time::timeout_at(deadline, retry).await {
+                Ok(next) => data = next?,
+                Err(_) => break,
             }
-            break data;
-        };
+        }
         if let Some(err_obj) = data.get("error") {
             let code = err_obj
                 .get("code")
@@ -448,68 +463,29 @@ impl SubnetManager for BtcSubnetManager {
         };
         tracing::info!("creating subnet on btc with params: {params:?}");
 
-        let body = json!({
-            "jsonrpc": "2.0",
-            "method": "createsubnet",
-            "id": 1,
-            "params": {
-                "min_validator_stake":     token_amount_to_satoshi(params.min_validator_stake)?,
-                "power_unit_exponent":     params.power_unit_exponent,
-                "min_validators":          params.min_validators,
-                "bottomup_check_period":   params.bottomup_check_period,
-                "active_validators_limit": params.active_validators_limit,
-                "min_cross_msg_fee":       token_amount_to_satoshi(params.min_cross_msg_fee)?,
-                "whitelist":               params.validator_whitelist,
-                "epoch_length":            params.epoch_length,
-                "min_timeout":             params.min_timeout,
-                "max_timeout":             params.max_timeout,
-                "min_deposit":             token_amount_to_satoshi(params.min_deposit)?,
-                "kill_vote_period":        params.kill_vote_period,
-                "kill_delay_period":       params.kill_delay_period,
-            }
-        });
-        tracing::trace!("Request body: {body:?}");
-
-        let resp = self
-            .client
-            .post(self.rpc_url.clone())
-            .json(&body)
-            .send()
+        let result = self
+            .rpc_call(
+                "createsubnet",
+                json!({
+                    "min_validator_stake":     token_amount_to_satoshi(params.min_validator_stake)?,
+                    "power_unit_exponent":     params.power_unit_exponent,
+                    "min_validators":          params.min_validators,
+                    "bottomup_check_period":   params.bottomup_check_period,
+                    "active_validators_limit": params.active_validators_limit,
+                    "min_cross_msg_fee":       token_amount_to_satoshi(params.min_cross_msg_fee)?,
+                    "whitelist":               params.validator_whitelist,
+                    "epoch_length":            params.epoch_length,
+                    "min_timeout":             params.min_timeout,
+                    "max_timeout":             params.max_timeout,
+                    "min_deposit":             token_amount_to_satoshi(params.min_deposit)?,
+                    "kill_vote_period":        params.kill_vote_period,
+                    "kill_delay_period":       params.kill_delay_period,
+                }),
+            )
             .await?;
 
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "Create Subnet request failed with status: {}",
-                resp.status()
-            ));
-        }
-
-        let data = resp.json::<Value>().await?;
-
-        if let Some(err_obj) = data.get("error") {
-            let code = err_obj
-                .get("code")
-                .and_then(Value::as_i64)
-                .unwrap_or_default();
-            let message = err_obj
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("Unknown error");
-            let error_data = err_obj
-                .get("data")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            return Err(anyhow!(
-                "JSON-RPC error: code={}, message={}, details={}",
-                code,
-                message,
-                error_data
-            ));
-        }
-
-        let subnet_id = data
-            .get("result")
-            .and_then(|r| r.get("subnet_id"))
+        let subnet_id = result
+            .get("subnet_id")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("Missing 'result.subnet_id' in JSON-RPC response"))?;
 
@@ -581,54 +557,15 @@ impl SubnetManager for BtcSubnetManager {
         };
 
         tracing::info!("staking subnet on btc with params: {params:?}");
-        let body = json!({
-            "jsonrpc": "2.0",
-            "method": "stakecollateral",
-            "id": 1,
-            "params": {
+        self.rpc_call(
+            "stakecollateral",
+            json!({
                 "subnet_id":     params.subnet_id.to_string(),
                 "amount":        token_amount_to_satoshi(params.collateral)?,
                 "pubkey":        params.public_key,
-            }
-        });
-        tracing::trace!("Request body: {body:?}");
-
-        let resp = self
-            .client
-            .post(self.rpc_url.clone())
-            .json(&body)
-            .send()
-            .await?;
-
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "stakecollateral request failed with status: {}",
-                resp.status()
-            ));
-        }
-
-        let data = resp.json::<Value>().await?;
-
-        if let Some(err_obj) = data.get("error") {
-            let code = err_obj
-                .get("code")
-                .and_then(Value::as_i64)
-                .unwrap_or_default();
-            let message = err_obj
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("Unknown error");
-            let error_data = err_obj
-                .get("data")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            return Err(anyhow!(
-                "JSON-RPC error: code={}, message={}, details={}",
-                code,
-                message,
-                error_data
-            ));
-        }
+            }),
+        )
+        .await?;
 
         tracing::info!("stakecollateral request successful");
         Ok(())
@@ -644,53 +581,14 @@ impl SubnetManager for BtcSubnetManager {
 
         // We don't need to send the public key because the RPC method
         // will use the one from the wallet.
-        let body = json!({
-            "jsonrpc": "2.0",
-            "method": "unstakecollateral",
-            "id": 1,
-            "params": {
+        self.rpc_call(
+            "unstakecollateral",
+            json!({
                 "subnet_id":     params.subnet_id.to_string(),
                 "amount":        token_amount_to_satoshi(params.collateral)?,
-            }
-        });
-        tracing::trace!("Request body: {body:?}");
-
-        let resp = self
-            .client
-            .post(self.rpc_url.clone())
-            .json(&body)
-            .send()
-            .await?;
-
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "unstakecollateral request failed with status: {}",
-                resp.status()
-            ));
-        }
-
-        let data = resp.json::<Value>().await?;
-
-        if let Some(err_obj) = data.get("error") {
-            let code = err_obj
-                .get("code")
-                .and_then(Value::as_i64)
-                .unwrap_or_default();
-            let message = err_obj
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("Unknown error");
-            let error_data = err_obj
-                .get("data")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            return Err(anyhow!(
-                "JSON-RPC error: code={}, message={}, details={}",
-                code,
-                message,
-                error_data
-            ));
-        }
+            }),
+        )
+        .await?;
 
         let current_height = self.chain_head_height().await?;
         tracing::info!("unstakecollateral submitted at height {current_height}");
@@ -785,52 +683,13 @@ impl SubnetManager for BtcSubnetManager {
 
         // We don't need to send the public key because the RPC method
         // will use the one from the wallet, same as in unstakecollateral.
-        let body = json!({
-            "jsonrpc": "2.0",
-            "method": "killsubnet",
-            "id": 1,
-            "params": {
+        self.rpc_call(
+            "killsubnet",
+            json!({
                 "subnet_id":     params.subnet_id.to_string(),
-            }
-        });
-        tracing::trace!("Request body: {body:?}");
-
-        let resp = self
-            .client
-            .post(self.rpc_url.clone())
-            .json(&body)
-            .send()
-            .await?;
-
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "killsubnet request failed with status: {}",
-                resp.status()
-            ));
-        }
-
-        let data = resp.json::<Value>().await?;
-
-        if let Some(err_obj) = data.get("error") {
-            let code = err_obj
-                .get("code")
-                .and_then(Value::as_i64)
-                .unwrap_or_default();
-            let message = err_obj
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("Unknown error");
-            let error_data = err_obj
-                .get("data")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            return Err(anyhow!(
-                "JSON-RPC error: code={}, message={}, details={}",
-                code,
-                message,
-                error_data
-            ));
-        }
+            }),
+        )
+        .await?;
 
         let current_height = self.chain_head_height().await?;
         tracing::info!("killsubnet submitted at height {current_height}");
@@ -2876,6 +2735,18 @@ mod tests {
         BtcSubnetManager,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
+        slow_provider_mock(behind, answer, std::time::Duration::ZERO)
+    }
+
+    /// `provider_mock` whose provider answers each request after `delay`.
+    fn slow_provider_mock(
+        behind: usize,
+        answer: Value,
+        delay: std::time::Duration,
+    ) -> (
+        BtcSubnetManager,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = std::sync::Arc::new(AtomicUsize::new(0));
         let counted = calls.clone();
@@ -2887,6 +2758,7 @@ mod tests {
             };
             let answer = answer.clone();
             async move {
+                tokio::time::sleep(delay).await;
                 axum::Json(match call {
                     None => json!({"jsonrpc": "2.0", "id": 1, "result": 7}),
                     Some(call) if call < behind => json!({
@@ -2928,8 +2800,24 @@ mod tests {
         json!({"jsonrpc": "2.0", "id": 1, "result": {"txid": "ab", "amount": 5, "address": "bcrt1q"}})
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn join_exit_and_deposit_are_retried_while_the_monitor_is_behind() {
+    #[tokio::test]
+    async fn transactions_are_retried_while_the_monitor_is_behind() {
+        // Every provider method that sends a Bitcoin transaction
+        for method in [
+            "createsubnet",
+            "joinsubnet",
+            "fundsubnet",
+            "stakecollateral",
+            "unstakecollateral",
+            "unstakeue",
+            "killsubnet",
+        ] {
+            let (manager, requests) =
+                provider_mock(2, json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
+            manager.rpc_call(method, json!({})).await.unwrap();
+            assert_eq!(calls(&requests), 3, "{method}");
+        }
+
         let (manager, joins) = provider_mock(
             2,
             json!({"jsonrpc": "2.0", "id": 1, "result": {"join_txid": "ab"}}),
@@ -2966,17 +2854,30 @@ mod tests {
         assert_eq!(calls(&deposits), 3);
     }
 
-    #[tokio::test(start_paused = true)]
+    /// In real time: the deadline cuts a request in flight, which a paused clock skips to.
+    #[tokio::test]
     async fn an_exit_returns_the_error_after_thirty_seconds_of_a_monitor_behind() {
         let (manager, exits) = provider_mock(usize::MAX, exit_answer());
+        // A provider that answers after 7 seconds
+        let (slow_manager, _) =
+            slow_provider_mock(usize::MAX, exit_answer(), std::time::Duration::from_secs(7));
         let start = tokio::time::Instant::now();
+        let elapsed = |error: anyhow::Error| {
+            assert!(error.to_string().contains("code=-32004"), "{error}");
+            start.elapsed()
+        };
 
-        let error = manager.unstake_ue(test_subnet_id()).await.unwrap_err();
+        let (fast, slow) = tokio::join!(
+            async { elapsed(manager.unstake_ue(test_subnet_id()).await.unwrap_err()) },
+            async { elapsed(slow_manager.unstake_ue(test_subnet_id()).await.unwrap_err()) },
+        );
 
-        assert!(error.to_string().contains("code=-32004"), "{error}");
-        // The first call and one retry a second for 30 seconds
-        assert_eq!(calls(&exits), 31);
-        assert!(start.elapsed() >= std::time::Duration::from_secs(30));
+        // The first call and about one retry a second
+        assert!(calls(&exits) >= 25, "{}", calls(&exits));
+        for elapsed in [fast, slow] {
+            assert!(elapsed >= std::time::Duration::from_secs(30), "{elapsed:?}");
+            assert!(elapsed < std::time::Duration::from_secs(31), "{elapsed:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -2989,12 +2890,11 @@ mod tests {
         assert!(error.to_string().contains("code=-32602"), "{error}");
         assert_eq!(calls(&exits), 1);
 
-        let (manager, queries) = provider_mock(usize::MAX, exit_answer());
-        let error = manager
-            .rpc_call("geteotsrecords", json!({}))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("code=-32004"), "{error}");
-        assert_eq!(calls(&queries), 1);
+        for method in ["gencheckpointpsbt", "getsubnetcheckpoint", "geteotsrecords"] {
+            let (manager, queries) = provider_mock(usize::MAX, exit_answer());
+            let error = manager.rpc_call(method, json!({})).await.unwrap_err();
+            assert!(error.to_string().contains("code=-32004"), "{error}");
+            assert_eq!(calls(&queries), 1, "{method}");
+        }
     }
 }

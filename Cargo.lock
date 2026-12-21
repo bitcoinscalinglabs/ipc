@@ -3082,6 +3082,7 @@ dependencies = [
  "fendermint_actors_api",
  "fendermint_app_options",
  "fendermint_app_settings",
+ "fendermint_contract_test",
  "fendermint_crypto",
  "fendermint_eth_api",
  "fendermint_materializer",

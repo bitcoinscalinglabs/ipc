@@ -359,23 +359,32 @@ pub fn previous_checkpoint_height(
 }
 
 /// Sets the height of the previous checkpoint of every checkpoint in `to_sign` that needs a
-/// Bitcoin signature.
+/// Bitcoin signature. A checkpoint whose previous checkpoint cannot be read gets no Bitcoin
+/// signature.
 pub fn set_previous_heights<DB>(
     gateway: &GatewayCaller<DB>,
     state: &mut FvmExecState<DB>,
     period: u64,
     to_sign: &mut [CheckpointToSign],
-) -> anyhow::Result<()>
-where
+) where
     DB: Blockstore + Send + Sync + Clone + 'static,
 {
     for cp in to_sign.iter_mut().filter(|cp| cp.bitcoin_signature) {
-        cp.previous_height =
-            previous_checkpoint_height(cp.checkpoint.block_height.as_u64(), period, |h| {
-                Ok(gateway.bottom_up_checkpoint(state, h)?.is_some())
-            })?;
+        let height = cp.checkpoint.block_height.as_u64();
+        match previous_checkpoint_height(height, period, |h| {
+            Ok(gateway.bottom_up_checkpoint(state, h)?.is_some())
+        }) {
+            Ok(previous) => cp.previous_height = previous,
+            Err(e) => {
+                tracing::error!(
+                    error = %format!("{e:#}"),
+                    height,
+                    "no Bitcoin signature: failed to find the previous checkpoint"
+                );
+                cp.bitcoin_signature = false;
+            }
+        }
     }
-    Ok(())
 }
 
 /// The parent finality in the state that Fendermint stores at `height`, the state after subnet
