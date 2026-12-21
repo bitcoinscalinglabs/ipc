@@ -507,6 +507,22 @@ impl IpcProvider {
             .await
     }
 
+    /// Gives the parent's provider the EOTS key of `subnet` in the file `path` and its nonce seed
+    /// in the file `nonce_seed_path`, and returns `pk_eots`. Bitcoin parents only.
+    pub async fn import_eots_key(
+        &mut self,
+        subnet: SubnetID,
+        path: &std::path::Path,
+        nonce_seed_path: &std::path::Path,
+    ) -> anyhow::Result<String> {
+        let parent = subnet.parent().ok_or_else(|| anyhow!("no parent found"))?;
+        let parent_conn = self.get_connection(&parent)?;
+        parent_conn
+            .manager()
+            .import_eots_key(subnet, path, nonce_seed_path)
+            .await
+    }
+
     pub async fn leave_subnet(
         &mut self,
         subnet: SubnetID,

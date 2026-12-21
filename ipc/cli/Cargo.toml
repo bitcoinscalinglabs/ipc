@@ -24,6 +24,7 @@ fvm_ipld_encoding = { workspace = true }
 fvm_shared = { workspace = true }
 hex = { workspace = true }
 libsecp256k1 = { workspace = true }
+rand = { workspace = true }
 log = { workspace = true }
 num-derive = "0.3.3"
 num-bigint = { workspace = true }
@@ -49,3 +50,6 @@ ipc-provider = { workspace = true }
 ipc-api = { workspace = true }
 ipc-types = { workspace = true }
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile = { workspace = true }

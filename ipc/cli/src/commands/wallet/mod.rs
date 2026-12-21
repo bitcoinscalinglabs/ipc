@@ -14,6 +14,9 @@ use self::import::{WalletImport, WalletImportArgs};
 use self::list::{WalletList, WalletListArgs};
 use self::remove::{WalletRemove, WalletRemoveArgs};
 
+/// The `--wallet-type` of an EOTS key and its nonce seed.
+const EOTS: &str = "eots";
+
 mod balances;
 mod default;
 mod export;

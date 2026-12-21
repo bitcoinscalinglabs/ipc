@@ -763,6 +763,29 @@ impl SubnetManager for BtcSubnetManager {
         Ok(pubkey.to_string())
     }
 
+    async fn import_eots_key(
+        &self,
+        subnet: SubnetID,
+        path: &std::path::Path,
+        nonce_seed_path: &std::path::Path,
+    ) -> Result<String> {
+        let result = self
+            .rpc_call(
+                "importeotskey",
+                json!({
+                    "subnet_id": subnet.to_string(),
+                    "path": path,
+                    "nonce_seed_path": nonce_seed_path,
+                }),
+            )
+            .await?;
+        let pk_eots = result
+            .get("pk_eots")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Missing 'result.pk_eots' in JSON-RPC response"))?;
+        Ok(pk_eots.to_string())
+    }
+
     async fn leave_subnet(&self, subnet: SubnetID, _from: Address) -> Result<()> {
         tracing::info!("leaving subnet on btc with params: {subnet:?}");
         todo!()

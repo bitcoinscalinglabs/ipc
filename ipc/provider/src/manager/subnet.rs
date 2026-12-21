@@ -89,6 +89,19 @@ pub trait SubnetManager:
         ))
     }
 
+    /// Gives the provider the EOTS key of `subnet` in the file `path` and its nonce seed in the
+    /// file `nonce_seed_path`, and returns `pk_eots`. Bitcoin parents only.
+    async fn import_eots_key(
+        &self,
+        subnet: SubnetID,
+        _path: &std::path::Path,
+        _nonce_seed_path: &std::path::Path,
+    ) -> Result<String> {
+        Err(anyhow::anyhow!(
+            "an EOTS key import is not supported on this parent network (subnet {subnet})"
+        ))
+    }
+
     /// Sends a request to leave a subnet from a wallet address.
     async fn leave_subnet(&self, subnet: SubnetID, from: Address) -> Result<()>;
 

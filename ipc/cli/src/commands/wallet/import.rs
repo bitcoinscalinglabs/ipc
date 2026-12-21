@@ -9,6 +9,7 @@ use ipc_wallet::WalletType;
 use std::fmt::Debug;
 use std::str::FromStr;
 
+use super::EOTS;
 use crate::{get_ipc_provider, CommandLineHandler, GlobalArguments};
 use ipc_api::subnet_id::SubnetID;
 
@@ -22,6 +23,27 @@ impl CommandLineHandler for WalletImport {
         log::debug!("import wallet with args: {:?}", arguments);
 
         let mut provider = get_ipc_provider(global)?;
+        if arguments.wallet_type == EOTS {
+            let (Some(subnet), Some(path), Some(seed)) = (
+                &arguments.subnet,
+                &arguments.path,
+                &arguments.nonce_seed_path,
+            ) else {
+                bail!("--wallet-type eots requires --subnet, --path and --nonce-seed-path");
+            };
+            let pk_eots = provider
+                .import_eots_key(
+                    SubnetID::from_str(subnet)?,
+                    &std::path::absolute(path)?,
+                    &std::path::absolute(seed)?,
+                )
+                .await?;
+            println!("{pk_eots}");
+            return Ok(());
+        }
+        if arguments.nonce_seed_path.is_some() {
+            bail!("--nonce-seed-path requires --wallet-type eots");
+        }
         let wallet_type = WalletType::from_str(&arguments.wallet_type)?;
 
         if let (Some(subnet), Some(path)) = (&arguments.subnet, &arguments.path) {
@@ -85,7 +107,7 @@ impl CommandLineHandler for WalletImport {
 .args(&["path", "private_key"]),
 ))]
 pub(crate) struct WalletImportArgs {
-    #[arg(long, help = "The type of the wallet, i.e. fvm, evm, btc")]
+    #[arg(long, help = "The type of the wallet, i.e. fvm, evm, btc, eots")]
     pub wallet_type: String,
     #[arg(
         long,
@@ -103,9 +125,17 @@ pub(crate) struct WalletImportArgs {
         long,
         requires = "path",
         conflicts_with = "private_key",
-        help = "The subnet whose validator key the provider of its parent stores, from --path"
+        required_if_eq("wallet_type", EOTS),
+        help = "The subnet whose validator key (btc) or EOTS key (eots) the provider of its parent stores, from --path"
     )]
     pub subnet: Option<String>,
+    #[arg(
+        long,
+        requires = "subnet",
+        required_if_eq("wallet_type", EOTS),
+        help = "The file of the nonce seed of the EOTS key, only for eots wallet type"
+    )]
+    pub nonce_seed_path: Option<String>,
 }
 
 #[cfg(test)]
@@ -140,6 +170,70 @@ mod tests {
         assert_eq!(args.subnet.as_deref(), Some(subnet.as_str()));
         assert_eq!(args.path.as_deref(), Some("/keys/validator.key"));
         assert!(args.private_key.is_none());
+    }
+
+    #[test]
+    fn eots_key_import_takes_the_subnet_the_key_file_and_the_seed_file() {
+        let args = parse(&[
+            "import",
+            "--wallet-type",
+            "eots",
+            "--subnet",
+            "/r0/subnet",
+            "--path",
+            "eots.sk",
+            "--nonce-seed-path",
+            "eots.seed",
+        ])
+        .unwrap();
+        assert_eq!(args.wallet_type, "eots");
+        assert_eq!(args.subnet.as_deref(), Some("/r0/subnet"));
+        assert_eq!(args.path.as_deref(), Some("eots.sk"));
+        assert_eq!(args.nonce_seed_path.as_deref(), Some("eots.seed"));
+
+        let eots = ["import", "--wallet-type", "eots"];
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "missing seed file",
+                &["--subnet", "/r0/subnet", "--path", "eots.sk"],
+            ),
+            (
+                "missing subnet",
+                &["--path", "eots.sk", "--nonce-seed-path", "eots.seed"],
+            ),
+            (
+                "missing key file",
+                &["--subnet", "/r0/subnet", "--nonce-seed-path", "eots.seed"],
+            ),
+            (
+                "inline key instead of the key file",
+                &[
+                    "--subnet",
+                    "/r0/subnet",
+                    "--private-key",
+                    "01",
+                    "--nonce-seed-path",
+                    "eots.seed",
+                ],
+            ),
+        ];
+        for (name, arguments) in cases {
+            let arguments: Vec<&str> = eots.iter().chain(arguments.iter()).copied().collect();
+            assert!(parse(&arguments).is_err(), "{name}");
+        }
+        assert!(
+            parse(&[
+                "import",
+                "--wallet-type",
+                "btc",
+                "--path",
+                "k",
+                "--nonce-seed-path",
+                "s"
+            ])
+            .is_err(),
+            "a seed file without a subnet"
+        );
     }
 
     #[test]
