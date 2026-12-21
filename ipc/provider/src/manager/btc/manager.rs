@@ -739,6 +739,24 @@ impl SubnetManager for BtcSubnetManager {
         })
     }
 
+    async fn import_validator_key(
+        &self,
+        subnet: SubnetID,
+        path: &std::path::Path,
+    ) -> Result<String> {
+        let result = self
+            .rpc_call(
+                "importvalidatorkey",
+                json!({ "subnet_id": subnet.to_string(), "path": path }),
+            )
+            .await?;
+        let pubkey = result
+            .get("pubkey")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Missing 'result.pubkey' in JSON-RPC response"))?;
+        Ok(pubkey.to_string())
+    }
+
     async fn leave_subnet(&self, subnet: SubnetID, _from: Address) -> Result<()> {
         tracing::info!("leaving subnet on btc with params: {subnet:?}");
         todo!()

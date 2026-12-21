@@ -77,6 +77,18 @@ pub trait SubnetManager:
         ))
     }
 
+    /// Gives the provider the validator key of `subnet` in the file `path` and returns its public
+    /// key. Bitcoin parents only.
+    async fn import_validator_key(
+        &self,
+        subnet: SubnetID,
+        _path: &std::path::Path,
+    ) -> Result<String> {
+        Err(anyhow::anyhow!(
+            "a validator key import is not supported on this parent network (subnet {subnet})"
+        ))
+    }
+
     /// Sends a request to leave a subnet from a wallet address.
     async fn leave_subnet(&self, subnet: SubnetID, from: Address) -> Result<()>;
 

@@ -491,6 +491,21 @@ impl IpcProvider {
         parent_conn.manager().unstake_ue(subnet).await
     }
 
+    /// Gives the parent's provider the validator key of `subnet` in the file `path`, and returns
+    /// its public key. Bitcoin parents only.
+    pub async fn import_validator_key(
+        &mut self,
+        subnet: SubnetID,
+        path: &std::path::Path,
+    ) -> anyhow::Result<String> {
+        let parent = subnet.parent().ok_or_else(|| anyhow!("no parent found"))?;
+        let parent_conn = self.get_connection(&parent)?;
+        parent_conn
+            .manager()
+            .import_validator_key(subnet, path)
+            .await
+    }
+
     pub async fn leave_subnet(
         &mut self,
         subnet: SubnetID,
