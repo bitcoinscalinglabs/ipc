@@ -1322,6 +1322,8 @@ impl SubnetManager for BtcSubnetManager {
         subnet_id: &SubnetID,
         checkpoint: BottomUpCheckpoint,
         slash_signatures: Vec<ipc_api::eots::SlashPreSignature>,
+        parent_finality: u64,
+        previous_parent_finality: Option<u64>,
     ) -> Result<BitcoinCheckpointSignature> {
         tracing::debug!("Creating bitcoin signatures for checkpoint: {checkpoint:?}");
 
@@ -1329,7 +1331,13 @@ impl SubnetManager for BtcSubnetManager {
             "jsonrpc": "2.0",
             "method": "gencheckpointpsbt",
             "id": 1,
-            "params": gen_checkpoint_psbt_params(subnet_id, checkpoint, slash_signatures)?,
+            "params": gen_checkpoint_psbt_params(
+                subnet_id,
+                checkpoint,
+                slash_signatures,
+                parent_finality,
+                previous_parent_finality,
+            )?,
         });
 
         tracing::trace!("Request body: {body:?}");
@@ -1715,6 +1723,8 @@ fn gen_checkpoint_psbt_params(
     subnet_id: &SubnetID,
     checkpoint: BottomUpCheckpoint,
     slash_signatures: Vec<ipc_api::eots::SlashPreSignature>,
+    parent_finality: u64,
+    previous_parent_finality: Option<u64>,
 ) -> Result<Value> {
     // One entry per output with its posted signatures, in posting order
     let mut entries: std::collections::BTreeMap<(String, u32), Vec<String>> =
@@ -1816,6 +1826,8 @@ fn gen_checkpoint_psbt_params(
         "token_supply_adjustments": token_supply_adjustments,
         "token_transfers":      token_transfers,
         "slash_pre_signatures": slash_entries,
+        "parent_finality_height": parent_finality,
+        "previous_parent_finality_height": previous_parent_finality,
     }))
 }
 
@@ -2685,15 +2697,16 @@ mod tests {
         SubnetID::new(4, vec![child])
     }
 
-    #[test]
-    fn gen_checkpoint_psbt_params_hold_the_slash_pre_signatures_per_output() {
+    /// A checkpoint at subnet height 30 that carries `slash_pre_signature_count` slash
+    /// pre-signatures.
+    fn checkpoint_at_30(slash_pre_signature_count: u64) -> BottomUpCheckpoint {
         use ipc_api::checkpoint::consensus::{AggregatedStats, CompressedSummary};
-        let checkpoint = BottomUpCheckpoint {
+        BottomUpCheckpoint {
             subnet_id: test_subnet_id(),
             block_height: 30,
             block_hash: vec![1; 32],
             next_configuration_number: 0,
-            slash_pre_signature_count: 3,
+            slash_pre_signature_count,
             msgs: vec![],
             activity_rollup: ipc_api::checkpoint::CompressedActivityRollup {
                 consensus: CompressedSummary {
@@ -2704,7 +2717,12 @@ mod tests {
                     data_root_commitment: vec![],
                 },
             },
-        };
+        }
+    }
+
+    #[test]
+    fn gen_checkpoint_psbt_params_hold_the_slash_pre_signatures_per_output() {
+        let checkpoint = checkpoint_at_30(3);
         let txid = "ab".repeat(32);
         let posted = |vout, byte| ipc_api::eots::SlashPreSignature {
             txid: txid.clone(),
@@ -2712,8 +2730,14 @@ mod tests {
             signature: vec![byte; 64],
         };
         let slash_signatures = vec![posted(1, 2), posted(0, 1), posted(1, 3)];
-        let params =
-            gen_checkpoint_psbt_params(&test_subnet_id(), checkpoint, slash_signatures).unwrap();
+        let params = gen_checkpoint_psbt_params(
+            &test_subnet_id(),
+            checkpoint,
+            slash_signatures,
+            1090,
+            Some(1089),
+        )
+        .unwrap();
         assert_eq!(params["slash_pre_signature_count"], 3);
         // One entry per output, its signatures in posting order
         assert_eq!(
@@ -2723,6 +2747,26 @@ mod tests {
                 { "txid": txid, "vout": 1, "signatures": [hex::encode([2; 64]), hex::encode([3; 64])] },
             ])
         );
+    }
+
+    #[test]
+    fn gen_checkpoint_psbt_params_hold_the_parent_finalities() {
+        let params = gen_checkpoint_psbt_params(
+            &test_subnet_id(),
+            checkpoint_at_30(0),
+            vec![],
+            1090,
+            Some(1089),
+        )
+        .unwrap();
+        assert_eq!(params["parent_finality_height"], 1090);
+        assert_eq!(params["previous_parent_finality_height"], 1089);
+        // The first checkpoint has no previous checkpoint
+        let first =
+            gen_checkpoint_psbt_params(&test_subnet_id(), checkpoint_at_30(0), vec![], 999, None)
+                .unwrap();
+        assert_eq!(first["parent_finality_height"], 999);
+        assert_eq!(first["previous_parent_finality_height"], Value::Null);
     }
 
     #[test]

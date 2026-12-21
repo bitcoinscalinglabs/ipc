@@ -33,7 +33,7 @@ use fendermint_vm_interpreter::fvm::state::{
     FvmUpdatableParams,
 };
 use fendermint_vm_interpreter::fvm::store::ReadOnlyBlockstore;
-use fendermint_vm_interpreter::fvm::{EndBlockOutput, FvmApplyRet};
+use fendermint_vm_interpreter::fvm::{EndBlockOutput, FvmApplyRet, PARENT_FINALITY_QUERY_PATH};
 use fendermint_vm_interpreter::genesis::{read_genesis_car, GenesisAppState};
 use fendermint_vm_interpreter::signed::InvalidSignature;
 use fendermint_vm_interpreter::{
@@ -410,6 +410,22 @@ where
         Ok((state.state_params, state.block_height))
     }
 
+    /// The parent finality in the state stored at `height`: an error when the state history no
+    /// longer holds that state.
+    fn parent_finality_at(&self, height: BlockHeight) -> Result<BlockHeight> {
+        let state_params = state_params_in_history(&self.state_hist, &self.db.read(), height)?;
+        let mut state = FvmExecState::new(
+            ReadOnlyBlockstore::new(self.state_store.clone()),
+            self.multi_engine.as_ref(),
+            height as ChainEpoch,
+            state_params,
+        )
+        .context("error creating execution state")?;
+        Ok(GatewayCaller::default()
+            .get_latest_parent_finality(&mut state)?
+            .height)
+    }
+
     /// Check whether the state has been initialized by genesis.
     ///
     /// We can't run queries on the initial empty state becase the actors haven't been inserted yet.
@@ -639,6 +655,20 @@ where
                 self.chain_env.eots_votes.as_ref(),
                 self.gateway_final_height(),
             ));
+        }
+        if request.path == PARENT_FINALITY_QUERY_PATH {
+            return Ok(match self.parent_finality_at(request.height.value()) {
+                Ok(parent_finality) => response::Query {
+                    value: parent_finality.to_be_bytes().to_vec().into(),
+                    height: request.height,
+                    ..Default::default()
+                },
+                Err(e) => response::Query {
+                    code: 1.into(),
+                    info: format!("{e:#}"),
+                    ..Default::default()
+                },
+            });
         }
         let db = self.state_store_clone();
         let height = FvmQueryHeight::from(request.height.value());
@@ -1252,5 +1282,54 @@ where
         }
 
         Ok(default)
+    }
+}
+
+/// The parameters of the state stored at `height`: an error when the state history no longer
+/// holds that state.
+fn state_params_in_history<S>(
+    state_hist: &KVCollection<S, BlockHeight, FvmStateParams>,
+    tx: &impl KVRead<S>,
+    height: BlockHeight,
+) -> Result<FvmStateParams>
+where
+    S: KVStore + Encode<BlockHeight> + Codec<FvmStateParams>,
+{
+    state_hist
+        .get(tx, &height)
+        .context("error looking up history")?
+        .ok_or_else(|| anyhow!("the state history holds no state at height {height}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AppStore;
+    use fendermint_storage::im::InMemoryBackend;
+
+    /// A state that the state history no longer holds is an error, not the latest state.
+    #[test]
+    fn a_state_missing_from_the_state_history_is_an_error() {
+        let db = InMemoryBackend::<AppStore>::default();
+        let state_hist =
+            KVCollection::<AppStore, BlockHeight, FvmStateParams>::new("state_hist".to_string());
+        let latest = FvmStateParams {
+            timestamp: Timestamp(0),
+            state_root: Cid::default(),
+            network_version: NetworkVersion::V21,
+            base_fee: TokenAmount::zero(),
+            circ_supply: TokenAmount::zero(),
+            chain_id: 7,
+            power_scale: 0,
+            app_version: 0,
+            consensus_params: None,
+            reward_state: None,
+        };
+        // Height 11 is the latest state, height 10 is pruned
+        db.with_write(|tx| state_hist.put(tx, &11, &latest))
+            .unwrap();
+        assert!(state_params_in_history(&state_hist, &db.read(), 10).is_err());
+        let found = state_params_in_history(&state_hist, &db.read(), 11).unwrap();
+        assert_eq!(found.chain_id, 7);
     }
 }

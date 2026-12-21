@@ -21,7 +21,7 @@ pub(crate) mod gas;
 pub(crate) mod topdown;
 
 pub use check::FvmCheckRet;
-pub use checkpoint::PowerUpdates;
+pub use checkpoint::{PowerUpdates, PARENT_FINALITY_QUERY_PATH};
 pub use exec::{EndBlockOutput, FvmApplyRet};
 use fendermint_crypto::{PublicKey, SecretKey};
 pub use fendermint_vm_message::query::FvmQuery;

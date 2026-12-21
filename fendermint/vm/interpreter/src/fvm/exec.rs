@@ -302,6 +302,13 @@ where
                     }
 
                     if !to_sign.is_empty() {
+                        checkpoint::set_previous_heights(
+                            &self.gateway,
+                            &mut state,
+                            period,
+                            &mut to_sign,
+                        )
+                        .context("failed to find the previous checkpoints")?;
                         let client = self.client.clone();
                         let gateway = self.gateway.clone();
                         let chain_id = state.chain_id();

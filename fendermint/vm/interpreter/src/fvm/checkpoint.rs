@@ -333,6 +333,77 @@ pub struct CheckpointToSign {
     pub checkpoint: getter::BottomUpCheckpoint,
     pub checkpoint_signature: bool,
     pub bitcoin_signature: bool,
+    /// The height of the previous checkpoint, set for a Bitcoin signature
+    pub previous_height: Option<u64>,
+}
+
+/// ABCI query path of the parent finality in the state that Fendermint stores at the query
+/// height, answered only from the state history.
+pub const PARENT_FINALITY_QUERY_PATH: &str = "/parent_finality";
+
+/// The height of the checkpoint before the checkpoint at `height`: the highest height below
+/// `height`, at or above the multiple of `period` below it, with a checkpoint. `None` for the
+/// first checkpoint.
+pub fn previous_checkpoint_height(
+    height: u64,
+    period: u64,
+    mut has_checkpoint: impl FnMut(u64) -> anyhow::Result<bool>,
+) -> anyhow::Result<Option<u64>> {
+    let lowest = (height.saturating_sub(1) / period * period).max(1);
+    for candidate in (lowest..height).rev() {
+        if has_checkpoint(candidate)? {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
+/// Sets the height of the previous checkpoint of every checkpoint in `to_sign` that needs a
+/// Bitcoin signature.
+pub fn set_previous_heights<DB>(
+    gateway: &GatewayCaller<DB>,
+    state: &mut FvmExecState<DB>,
+    period: u64,
+    to_sign: &mut [CheckpointToSign],
+) -> anyhow::Result<()>
+where
+    DB: Blockstore + Send + Sync + Clone + 'static,
+{
+    for cp in to_sign.iter_mut().filter(|cp| cp.bitcoin_signature) {
+        cp.previous_height =
+            previous_checkpoint_height(cp.checkpoint.block_height.as_u64(), period, |h| {
+                Ok(gateway.bottom_up_checkpoint(state, h)?.is_some())
+            })?;
+    }
+    Ok(())
+}
+
+/// The parent finality in the state that Fendermint stores at `height`, the state after subnet
+/// block `height - 1`. An error when its state history no longer holds that state.
+async fn parent_finality_at<C>(client: &C, height: u64) -> anyhow::Result<u64>
+where
+    C: Client + Sync,
+{
+    let res = client
+        .abci_query(
+            Some(PARENT_FINALITY_QUERY_PATH.to_string()),
+            vec![],
+            Some(Height::try_from(height)?),
+            false,
+        )
+        .await?;
+    if res.code.is_err() {
+        return Err(anyhow!(
+            "no parent finality at height {height}: {}",
+            res.info
+        ));
+    }
+    let bytes: [u8; 8] = res
+        .value
+        .as_slice()
+        .try_into()
+        .context("the parent finality is not 8 bytes")?;
+    Ok(u64::from_be_bytes(bytes))
 }
 
 /// Heights `H > 0` whose `H + 1` lies in `(prev_final, final_height]`.
@@ -368,6 +439,7 @@ where
                 checkpoint,
                 checkpoint_signature: true,
                 bitcoin_signature: true,
+                previous_height: None,
             });
         }
     }
@@ -420,6 +492,7 @@ pub fn resign_plan(
                     checkpoint: cp,
                     checkpoint_signature: true,
                     bitcoin_signature: false,
+                    previous_height: None,
                 },
             );
         }
@@ -431,6 +504,7 @@ pub fn resign_plan(
                 checkpoint: cp,
                 checkpoint_signature: false,
                 bitcoin_signature: false,
+                previous_height: None,
             })
             .bitcoin_signature = true;
     }
@@ -545,6 +619,7 @@ where
     };
 
     let block_hash = cp.checkpoint.block_hash;
+    let previous_height = cp.previous_height;
     let checkpoint = convert_checkpoint(cp.checkpoint)?;
 
     if cp.checkpoint_signature {
@@ -575,6 +650,18 @@ where
             .fevm_view(Address::from(gateway.addr()), calldata, chain_id)
             .await
             .context("failed to read the carried slash pre-signatures")?;
+        // `P_h` and `P_{h'}`: the state after subnet block `x` is stored at height `x + 1`
+        let parent_finality = parent_finality_at(client, height.value() + 1)
+            .await
+            .context("failed to read the parent finality of the checkpoint")?;
+        let previous_parent_finality = match previous_height {
+            Some(previous) => Some(
+                parent_finality_at(client, previous + 1)
+                    .await
+                    .context("failed to read the parent finality of the previous checkpoint")?,
+            ),
+            None => None,
+        };
         broadcast_bitcoin_signature(
             &validator_ctx.broadcaster,
             gateway,
@@ -583,6 +670,7 @@ where
             checkpoint,
             chain_id,
             decode_slash_pre_signatures(&data)?,
+            (parent_finality, previous_parent_finality),
         )
         .await
         .context("failed to broadcast bitcoin signature")?;
@@ -612,6 +700,8 @@ fn parent_is_bitcoin(subnet_id: &Option<ipc_api::subnet_id::SubnetID>) -> bool {
     false
 }
 
+/// `parent_finalities` holds `P_h` of the checkpoint and `P_{h'}` of the previous checkpoint.
+#[allow(clippy::too_many_arguments)]
 async fn broadcast_bitcoin_signature<C, DB>(
     broadcaster: &Broadcaster<C>,
     gateway: &GatewayCaller<DB>,
@@ -620,6 +710,7 @@ async fn broadcast_bitcoin_signature<C, DB>(
     checkpoint: checkpoint::BottomUpCheckpoint,
     chain_id: ChainID,
     slash_signatures: Vec<ipc_api::eots::SlashPreSignature>,
+    parent_finalities: (u64, Option<u64>),
 ) -> anyhow::Result<()>
 where
     C: Client + Clone + Send + Sync + 'static,
@@ -630,6 +721,8 @@ where
             subnet_id,
             ipc_api::checkpoint::BottomUpCheckpoint::try_from(checkpoint.clone())?,
             slash_signatures,
+            parent_finalities.0,
+            parent_finalities.1,
         )
         .await?;
     tracing::trace!(
@@ -854,7 +947,7 @@ mod tests {
 
     use crate::fvm::checkpoint::{
         checkpoint_heights_above, into_power_map, newly_final_heights, outputs_to_presign,
-        power_diff, resign_plan, should_post_slash_pre_signature,
+        power_diff, previous_checkpoint_height, resign_plan, should_post_slash_pre_signature,
     };
 
     use super::{checkpoint::GetSlashOutputReturn, getter, PowerTable, PowerUpdates};
@@ -1024,6 +1117,18 @@ mod tests {
         }
         let expected: Vec<u64> = (1..prev).collect();
         assert_eq!(seen, expected);
+    }
+
+    /// Checkpoints at 10, 20, 23 (a full batch) and 30, period 10.
+    #[test]
+    fn the_previous_checkpoint_is_the_highest_checkpoint_below_from_the_multiple_of_the_period() {
+        let previous = |height| {
+            previous_checkpoint_height(height, 10, |h| Ok([10, 20, 23, 30].contains(&h))).unwrap()
+        };
+        assert_eq!(previous(30), Some(23));
+        assert_eq!(previous(23), Some(20));
+        assert_eq!(previous(20), Some(10));
+        assert_eq!(previous(10), None);
     }
 
     #[test]

@@ -283,11 +283,15 @@ pub trait SubnetManager:
 
     /// This function asks the parent subnet (bitcoin) to generate the required transaction for the given `checkpoint` and `subnet_id`.
     /// It is only required when the parent subnet is bitcoin.
+    /// `parent_finality` is `P_h` of the checkpoint, `previous_parent_finality` is `P_{h'}` of the
+    /// previous checkpoint, `None` for the first checkpoint.
     async fn get_checkpoint_transaction(
         &self,
         subnet_id: &SubnetID,
         checkpoint: BottomUpCheckpoint,
         slash_signatures: Vec<ipc_api::eots::SlashPreSignature>,
+        parent_finality: u64,
+        previous_parent_finality: Option<u64>,
     ) -> Result<ipc_api::checkpoint::BitcoinCheckpointSignature>;
 
     /// Fetches rewarded collaterals for a snapshot. Only supported when the parent subnet is Bitcoin.
