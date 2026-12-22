@@ -1994,9 +1994,15 @@ mod tests {
     use ipc_api::subnet_id::SubnetID;
     use std::str::FromStr;
 
-    #[tokio::test]
-    async fn checkpoint_bundle_at_reads_the_finalized_subnet_block() {
-        use crate::manager::subnet::BottomUpCheckpointRelayer;
+    /// A manager whose subnet RPC answers with a checkpoint bundle at subnet height 10 and its
+    /// Bitcoin signatures, and with an error to request number `fail_at`. Also returns the
+    /// requests.
+    fn subnet_rpc(
+        fail_at: Option<usize>,
+    ) -> (
+        super::EthSubnetManager,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) {
         use ethers::abi::AbiEncode;
         use ethers::contract::EthCall;
         use ipc_actors_abis::checkpointing_facet::GetBitcoinCheckpointSignaturesReturn;
@@ -2007,8 +2013,6 @@ mod tests {
         use serde_json::{json, Value};
         use std::sync::{Arc, Mutex};
 
-        // Answers with a checkpoint bundle at subnet height 10 and its Bitcoin signatures, and
-        // records the requests
         let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
         let recorded = requests.clone();
         let bundle_selector = format!(
@@ -2016,7 +2020,11 @@ mod tests {
             hex::encode(GetCheckpointSignatureBundleCall::selector())
         );
         let handler = move |axum::Json(request): axum::Json<Value>| {
-            recorded.lock().unwrap().push(request.clone());
+            let index = {
+                let mut recorded = recorded.lock().unwrap();
+                recorded.push(request.clone());
+                recorded.len() - 1
+            };
             let data = request["params"][0]["data"].as_str().unwrap_or_default();
             let answer = if data.starts_with(&bundle_selector) {
                 GetCheckpointSignatureBundleReturn {
@@ -2031,7 +2039,12 @@ mod tests {
                 GetBitcoinCheckpointSignaturesReturn::default().encode()
             };
             let answer = ethers::types::Bytes::from(answer);
-            async move { axum::Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": answer})) }
+            let reply = if fail_at == Some(index) {
+                json!({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32000, "message": "Subnet RPC unavailable"}})
+            } else {
+                json!({"jsonrpc": "2.0", "id": request["id"], "result": answer})
+            };
+            async move { axum::Json(reply) }
         };
         let app = axum::Router::new().route("/", axum::routing::post(handler));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2048,17 +2061,49 @@ mod tests {
             ethers::providers::Provider::try_from(url).unwrap(),
             None,
         );
+        (manager, requests)
+    }
+
+    #[tokio::test]
+    async fn checkpoint_bundle_at_reads_the_finalized_subnet_block() {
+        use crate::manager::subnet::BottomUpCheckpointRelayer;
+        let (manager, requests) = subnet_rpc(None);
 
         assert!(manager.checkpoint_bundle_at(10).await.unwrap().is_some());
 
         let requests = requests.lock().unwrap();
-        let calls: Vec<&Value> = requests
+        let calls: Vec<&serde_json::Value> = requests
             .iter()
             .filter(|r| r["method"] == "eth_call")
             .collect();
         assert_eq!(calls.len(), 2);
         for call in calls {
             assert_eq!(call["params"][1], "finalized");
+        }
+    }
+
+    /// A failed read fails the checkpoint bundle, with no read at another block tag.
+    #[tokio::test]
+    async fn checkpoint_bundle_at_with_a_failed_read_fails_without_another_block_tag() {
+        use crate::manager::subnet::BottomUpCheckpointRelayer;
+        let (healthy, requests) = subnet_rpc(None);
+        assert!(healthy.checkpoint_bundle_at(10).await.unwrap().is_some());
+        let read_count = requests.lock().unwrap().len();
+        assert!(read_count > 0);
+        for fail_at in 0..read_count {
+            let (manager, requests) = subnet_rpc(Some(fail_at));
+
+            assert!(
+                manager.checkpoint_bundle_at(10).await.is_err(),
+                "read {fail_at}"
+            );
+
+            let requests = requests.lock().unwrap();
+            assert!(!requests.is_empty());
+            for request in requests.iter() {
+                assert_eq!(request["method"], "eth_call", "{request}");
+                assert_eq!(request["params"][1], "finalized", "{request}");
+            }
         }
     }
 
