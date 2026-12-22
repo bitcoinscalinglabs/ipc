@@ -1998,18 +1998,40 @@ mod tests {
     async fn checkpoint_bundle_at_reads_the_finalized_subnet_block() {
         use crate::manager::subnet::BottomUpCheckpointRelayer;
         use ethers::abi::AbiEncode;
-        use ipc_actors_abis::gateway_getter_facet::GetCheckpointSignatureBundleReturn;
+        use ethers::contract::EthCall;
+        use ipc_actors_abis::checkpointing_facet::GetBitcoinCheckpointSignaturesReturn;
+        use ipc_actors_abis::gateway_getter_facet::{
+            BottomUpCheckpoint, GetCheckpointSignatureBundleCall,
+            GetCheckpointSignatureBundleReturn,
+        };
         use serde_json::{json, Value};
         use std::sync::{Arc, Mutex};
 
-        // Answers every call with an empty checkpoint bundle and records the requests
+        // Answers with a checkpoint bundle at subnet height 10 and its Bitcoin signatures, and
+        // records the requests
         let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
         let recorded = requests.clone();
+        let bundle_selector = format!(
+            "0x{}",
+            hex::encode(GetCheckpointSignatureBundleCall::selector())
+        );
         let handler = move |axum::Json(request): axum::Json<Value>| {
             recorded.lock().unwrap().push(request.clone());
-            let bundle =
-                ethers::types::Bytes::from(GetCheckpointSignatureBundleReturn::default().encode());
-            async move { axum::Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": bundle})) }
+            let data = request["params"][0]["data"].as_str().unwrap_or_default();
+            let answer = if data.starts_with(&bundle_selector) {
+                GetCheckpointSignatureBundleReturn {
+                    ch: BottomUpCheckpoint {
+                        block_height: ethers::types::U256::from(10),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .encode()
+            } else {
+                GetBitcoinCheckpointSignaturesReturn::default().encode()
+            };
+            let answer = ethers::types::Bytes::from(answer);
+            async move { axum::Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": answer})) }
         };
         let app = axum::Router::new().route("/", axum::routing::post(handler));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2027,14 +2049,14 @@ mod tests {
             None,
         );
 
-        assert!(manager.checkpoint_bundle_at(10).await.unwrap().is_none());
+        assert!(manager.checkpoint_bundle_at(10).await.unwrap().is_some());
 
         let requests = requests.lock().unwrap();
         let calls: Vec<&Value> = requests
             .iter()
             .filter(|r| r["method"] == "eth_call")
             .collect();
-        assert!(!calls.is_empty());
+        assert_eq!(calls.len(), 2);
         for call in calls {
             assert_eq!(call["params"][1], "finalized");
         }
