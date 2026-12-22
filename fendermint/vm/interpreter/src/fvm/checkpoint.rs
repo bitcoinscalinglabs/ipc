@@ -697,6 +697,28 @@ fn convert_checkpoint(
     Ok(checkpoint::BottomUpCheckpoint::from_token(cp.into_token())?)
 }
 
+/// The checkpoint data for the provider. A message that does not convert, such as a withdrawal or
+/// transfer to a malformed address, is left out of the checkpoint.
+fn checkpoint_data(
+    checkpoint: &checkpoint::BottomUpCheckpoint,
+) -> anyhow::Result<ipc_api::checkpoint::BottomUpCheckpoint> {
+    let mut msgs = Vec::new();
+    for msg in &checkpoint.msgs {
+        match ipc_api::cross::IpcEnvelope::try_from(msg.clone()) {
+            Ok(msg) => msgs.push(msg),
+            Err(e) => tracing::warn!(
+                nonce = msg.nonce,
+                "leaving out a message that cannot be converted: {e:#}"
+            ),
+        }
+    }
+    let data = ipc_api::checkpoint::BottomUpCheckpoint::try_from(checkpoint::BottomUpCheckpoint {
+        msgs: vec![],
+        ..checkpoint.clone()
+    })?;
+    Ok(ipc_api::checkpoint::BottomUpCheckpoint { msgs, ..data })
+}
+
 fn parent_is_bitcoin(subnet_id: &Option<ipc_api::subnet_id::SubnetID>) -> bool {
     if let Some(subnet_id) = subnet_id {
         return subnet_id.parent_network_type() == Some(ipc_api::subnet_id::NetworkType::Btc);
@@ -723,7 +745,7 @@ where
     let checkpoint_psbt = parent_manager
         .get_checkpoint_transaction(
             subnet_id,
-            ipc_api::checkpoint::BottomUpCheckpoint::try_from(checkpoint.clone())?,
+            checkpoint_data(&checkpoint)?,
             slash_signatures,
             parent_finalities.0,
             parent_finalities.1,
@@ -955,6 +977,55 @@ mod tests {
     };
 
     use super::{checkpoint::GetSlashOutputReturn, getter, PowerTable, PowerUpdates};
+
+    #[test]
+    fn checkpoint_data_leave_out_messages_that_cannot_be_converted() {
+        use super::{checkpoint, checkpoint_data};
+        use fvm_shared::address::Address;
+        use ipc_api::address::IPCAddress;
+        use ipc_api::cross::{IpcEnvelope, IpcMsgKind};
+        use ipc_api::subnet_id::SubnetID;
+
+        let child = SubnetID::new(4, vec![Address::new_delegated(10, &[0u8; 20]).unwrap()]);
+        let evm = Address::new_delegated(10, &[7u8; 20]).unwrap();
+        let envelope = |subnet: &SubnetID, to: &Address, nonce| {
+            checkpoint::IpcEnvelope::try_from(IpcEnvelope {
+                kind: IpcMsgKind::Transfer,
+                to: IPCAddress::new(subnet, to).unwrap(),
+                value: ipc_api::token_amount_from_satoshi(1000u64),
+                from: IPCAddress::new(&child, &evm).unwrap(),
+                message: vec![],
+                nonce,
+            })
+            .unwrap()
+        };
+        let malformed = |mut msg: checkpoint::IpcEnvelope| {
+            msg.to.raw_address = checkpoint::FvmAddress {
+                addr_type: 4,
+                payload: vec![1, 2, 3].into(),
+            };
+            msg
+        };
+        let root = SubnetID::new_root(4);
+        let btc = ipc_api::address::fvm_address_from_bitcoin_address("bcrt1qexample").unwrap();
+
+        let cp = checkpoint::BottomUpCheckpoint {
+            subnet_id: checkpoint::SubnetID::try_from(&child).unwrap(),
+            block_height: 30.into(),
+            msgs: vec![
+                envelope(&root, &btc, 0),
+                malformed(envelope(&root, &btc, 1)),
+                envelope(&child, &evm, 2),
+                malformed(envelope(&child, &evm, 3)),
+            ],
+            ..Default::default()
+        };
+
+        let data = checkpoint_data(&cp).unwrap();
+        let nonces: Vec<u64> = data.msgs.iter().map(|m| m.nonce).collect();
+        assert_eq!(nonces, vec![0, 2]);
+        assert_eq!(data.block_height, 30);
+    }
 
     fn checkpoint_at(height: u64) -> getter::BottomUpCheckpoint {
         getter::BottomUpCheckpoint {

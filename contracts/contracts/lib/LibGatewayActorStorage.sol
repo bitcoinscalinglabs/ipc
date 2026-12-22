@@ -99,8 +99,6 @@ struct GatewayActorStorage {
     address wrappedTokenFactory;
     /// @notice Iterable list of token addresses registered for bridging on this subnet.
     address[] registeredTokenAddresses;
-    /// @notice Index in `registeredTokenAddresses` of the first token whose supply the next checkpoint reads.
-    uint256 supplyReadStart;
     /// @notice Last checkpointed totalSupply per registered token.
     ///         Used to compute supply deltas (IPC:ETS) between checkpoints.
     mapping(address => uint256) lastCheckpointedSupply;
@@ -113,6 +111,8 @@ struct GatewayActorStorage {
     mapping(uint256 => CarriedSlashOutput[]) slashOutputsCarried;
     /// @notice Height of the checkpoint that carries each registered token's registration.
     mapping(address => uint256) tokenRegistrationHeight;
+    /// @notice Index in `registeredTokenAddresses` of the first token whose supply the next checkpoint reads.
+    uint256 supplyReadStart;
 }
 
 struct TokenMetadata {
