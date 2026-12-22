@@ -6,7 +6,7 @@ import "forge-std/Test.sol";
 import "../../contracts/errors/IPCErrors.sol";
 import {NumberContractFacetSeven} from "../helpers/contracts/NumberContractFacetSeven.sol";
 import {NumberContractFacetEight} from "../helpers/contracts/NumberContractFacetEight.sol";
-import {EMPTY_BYTES, METHOD_SEND} from "../../contracts/constants/Constants.sol";
+import {BURNT_FUNDS_ACTOR, EMPTY_BYTES, METHOD_SEND} from "../../contracts/constants/Constants.sol";
 import {IERC165} from "../../contracts/interfaces/IERC165.sol";
 import {IDiamond} from "../../contracts/interfaces/IDiamond.sol";
 import {IDiamondLoupe} from "../../contracts/interfaces/IDiamondLoupe.sol";
@@ -775,7 +775,95 @@ contract GatewayActorDiamondTest is Test, IntegrationTestBase, SubnetWithNativeT
         gatewayDiamond.manager().release{value: 0 ether}(FvmAddressHelper.from(msg.sender));
     }
 
+    function testGatewayDiamond_Release_Fails_NotWholeSatoshisOrBelowMinimum() public {
+        address[] memory path = new address[](2);
+        path[0] = address(1);
+        path[1] = address(2);
+
+        GatewayDiamond.ConstructorParams memory constructorParams = GatewayDiamond.ConstructorParams({
+            networkName: SubnetID({root: ROOTNET_CHAINID, route: path}),
+            bottomUpCheckPeriod: DEFAULT_CHECKPOINT_PERIOD,
+            majorityPercentage: DEFAULT_MAJORITY_PERCENTAGE,
+            genesisValidators: new Validator[](0),
+            activeValidatorsLimit: 100,
+            commitSha: DEFAULT_COMMIT_SHA,
+            wrappedTokenFactory: address(0),
+            ipcBtcToken: address(0x66),
+            ipcBtcEmissionSubnet: SubnetID({root: 0, route: new address[](0)}),
+            ipcBtcName: "IPC-BTC",
+            ipcBtcSymbol: "IPC-BTC",
+            ipcBtcDecimals: 18,
+            ipcBtcRegisterNative: false
+        });
+        gatewayDiamond = createGatewayDiamond(constructorParams);
+
+        address callerAddress = address(100);
+        vm.deal(callerAddress, 1 ether);
+        vm.startPrank(callerAddress);
+
+        uint64 nonceBefore = gatewayDiamond.getter().bottomUpNonce();
+        uint256 burntBefore = BURNT_FUNDS_ACTOR.balance;
+
+        vm.expectRevert(abi.encodeWithSelector(InvalidXnetMessage.selector, InvalidXnetMessageReason.Value));
+        gatewayDiamond.manager().release{value: 545e10}(FvmAddressHelper.from(callerAddress));
+        vm.expectRevert(abi.encodeWithSelector(InvalidXnetMessage.selector, InvalidXnetMessageReason.Value));
+        gatewayDiamond.manager().release{value: 546e10 + 1}(FvmAddressHelper.from(callerAddress));
+
+        require(gatewayDiamond.getter().bottomUpNonce() == nonceBefore, "a bottom-up message was committed");
+        require(BURNT_FUNDS_ACTOR.balance == burntBefore, "funds were burnt");
+
+        gatewayDiamond.manager().release{value: 546e10}(FvmAddressHelper.from(callerAddress));
+        require(gatewayDiamond.getter().bottomUpNonce() == nonceBefore + 1, "unexpected nonce");
+        require(BURNT_FUNDS_ACTOR.balance == burntBefore + 546e10, "unexpected burnt funds");
+    }
+
+    function testGatewayDiamond_Transfer_Fails_NotWholeSatoshisOrBelowMinimum() public {
+        address[] memory path = new address[](2);
+        path[0] = address(1);
+        path[1] = address(2);
+
+        GatewayDiamond.ConstructorParams memory constructorParams = GatewayDiamond.ConstructorParams({
+            networkName: SubnetID({root: ROOTNET_CHAINID, route: path}),
+            bottomUpCheckPeriod: DEFAULT_CHECKPOINT_PERIOD,
+            majorityPercentage: DEFAULT_MAJORITY_PERCENTAGE,
+            genesisValidators: new Validator[](0),
+            activeValidatorsLimit: 100,
+            commitSha: DEFAULT_COMMIT_SHA,
+            wrappedTokenFactory: address(0),
+            ipcBtcToken: address(0x66),
+            ipcBtcEmissionSubnet: SubnetID({root: 0, route: new address[](0)}),
+            ipcBtcName: "IPC-BTC",
+            ipcBtcSymbol: "IPC-BTC",
+            ipcBtcDecimals: 18,
+            ipcBtcRegisterNative: false
+        });
+        gatewayDiamond = createGatewayDiamond(constructorParams);
+
+        SubnetID memory dst = SubnetID({root: ROOTNET_CHAINID, route: new address[](1)});
+        dst.route[0] = address(3);
+
+        address callerAddress = address(100);
+        vm.deal(callerAddress, 1 ether);
+        vm.startPrank(callerAddress);
+
+        uint64 nonceBefore = gatewayDiamond.getter().bottomUpNonce();
+        uint256 burntBefore = BURNT_FUNDS_ACTOR.balance;
+
+        vm.expectRevert(abi.encodeWithSelector(InvalidXnetMessage.selector, InvalidXnetMessageReason.Value));
+        gatewayDiamond.manager().transfer{value: 329e10}(FvmAddressHelper.from(callerAddress), dst);
+        vm.expectRevert(abi.encodeWithSelector(InvalidXnetMessage.selector, InvalidXnetMessageReason.Value));
+        gatewayDiamond.manager().transfer{value: 330e10 + 1}(FvmAddressHelper.from(callerAddress), dst);
+
+        require(gatewayDiamond.getter().bottomUpNonce() == nonceBefore, "a bottom-up message was committed");
+        require(BURNT_FUNDS_ACTOR.balance == burntBefore, "funds were burnt");
+
+        gatewayDiamond.manager().transfer{value: 330e10}(FvmAddressHelper.from(callerAddress), dst);
+        require(gatewayDiamond.getter().bottomUpNonce() == nonceBefore + 1, "unexpected nonce");
+        require(BURNT_FUNDS_ACTOR.balance == burntBefore + 330e10, "unexpected burnt funds");
+    }
+
     function testGatewayDiamond_Release_Works_BLSAccount(uint256 releaseAmount, uint256 crossMsgFee) public {
+        releaseAmount = bound(releaseAmount, 546, 1e12) * 1e10;
         vm.assume(crossMsgFee >= DEFAULT_CROSS_MSG_FEE);
         vm.assume(releaseAmount < type(uint256).max);
         vm.assume(crossMsgFee > 0 && crossMsgFee < releaseAmount);
@@ -810,6 +898,7 @@ contract GatewayActorDiamondTest is Test, IntegrationTestBase, SubnetWithNativeT
     }
 
     function testGatewayDiamond_Release_Works_EmptyCrossMsgMeta(uint256 releaseAmount, uint256 crossMsgFee) public {
+        releaseAmount = bound(releaseAmount, 546, 1e12) * 1e10;
         vm.assume(crossMsgFee >= DEFAULT_CROSS_MSG_FEE);
         vm.assume(releaseAmount < type(uint256).max);
         vm.assume(crossMsgFee > 0 && crossMsgFee < releaseAmount);
@@ -845,6 +934,7 @@ contract GatewayActorDiamondTest is Test, IntegrationTestBase, SubnetWithNativeT
     }
 
     function testGatewayDiamond_Release_Works_NonEmptyCrossMsgMeta(uint256 releaseAmount, uint256 crossMsgFee) public {
+        releaseAmount = bound(releaseAmount, 546, 1e12) * 1e10;
         vm.assume(crossMsgFee >= DEFAULT_CROSS_MSG_FEE);
         vm.assume(releaseAmount < type(uint256).max / 2);
         vm.assume(crossMsgFee > 0 && crossMsgFee < releaseAmount);
@@ -2327,7 +2417,7 @@ contract GatewayActorDiamondTest is Test, IntegrationTestBase, SubnetWithNativeT
     }
 
     function testGatewayDiamond_PopulateBottomUpMsgBatch_Works() public {
-        uint256 releaseAmount = 10;
+        uint256 releaseAmount = 546e10;
         address from = address(100);
 
         address[] memory path = new address[](2);

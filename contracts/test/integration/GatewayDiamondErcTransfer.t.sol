@@ -26,7 +26,7 @@ import {GatewayErcFacet} from "../../contracts/gateway/GatewayErcFacet.sol";
 import {IWrappedToken} from "../../contracts/interfaces/IWrappedToken.sol";
 import {WrappedToken} from "../../contracts/token/WrappedToken.sol";
 import {WrappedTokenFactory} from "../../contracts/token/WrappedTokenFactory.sol";
-import {TokenNotRegistered, TokenMetadataNotFound, NotTokenOwner} from "../../contracts/errors/IPCErrors.sol";
+import {TokenNotRegistered, TokenMetadataNotFound, NotTokenOwner, NotSystemActor, InvalidTokenRegistration} from "../../contracts/errors/IPCErrors.sol";
 import {TokenMetadata} from "../../contracts/lib/LibGatewayActorStorage.sol";
 
 /// @dev Minimal ERC20 + Ownable for testing registerBridgeableToken.
@@ -50,6 +50,50 @@ contract OwnableTestToken is ERC20, Ownable {
 
     function mint(address to, uint256 amount) external onlyOwner {
         _mint(to, amount);
+    }
+
+    function burn(address from, uint256 amount) external onlyOwner {
+        _burn(from, amount);
+    }
+}
+
+/// @dev A token owned by its deployer whose `totalSupply()` returns a set value, no data, or uses all its gas.
+contract MockSupplyToken {
+    enum Mode {
+        Value,
+        NoData,
+        AllGas
+    }
+
+    address public owner = msg.sender;
+    string public name = "Mock";
+    string public symbol = "MCK";
+    uint8 public decimals = 18;
+    uint256 internal supply;
+    Mode internal mode;
+
+    constructor(uint256 supply_) {
+        supply = supply_;
+    }
+
+    function setSupply(uint256 supply_) external {
+        supply = supply_;
+    }
+
+    function setMode(Mode mode_) external {
+        mode = mode_;
+    }
+
+    function totalSupply() external view returns (uint256) {
+        if (mode == Mode.NoData) {
+            assembly {
+                return(0, 0)
+            }
+        }
+        if (mode == Mode.AllGas) {
+            while (true) {}
+        }
+        return supply;
     }
 }
 
@@ -588,62 +632,81 @@ contract GatewayDiamondErcTransferTest is Test, IntegrationTestBase {
     }
 
     // =========================================================================
-    // Protocol 2 Part B — getTokenSupplyDeltas / updateSupplySnapshots
+    // reportSupplyAdjustments
     // =========================================================================
 
-    function test_getTokenSupplyDeltas_afterMint() public {
-        ercFacet(targetGateway).registerBridgeableToken(address(token));
+    function reportSupply(uint256 height) internal returns (address[] memory tokens, int256[] memory deltas) {
+        vm.prank(FilAddress.SYSTEM_ACTOR);
+        return ercFacet(targetGateway).reportSupplyAdjustments(height);
+    }
 
+    /// @dev Registers `count` tokens on the target gateway; token i is at index i.
+    function registerTokens(uint256 count) internal returns (OwnableTestToken[] memory tokens) {
+        tokens = new OwnableTestToken[](count);
+        for (uint256 i; i < count; ++i) {
+            tokens[i] = new OwnableTestToken("Token", "TKN", 18, address(this));
+            ercFacet(targetGateway).registerBridgeableToken(address(tokens[i]));
+        }
+    }
+
+    function mintAll(OwnableTestToken[] memory tokens) internal {
+        for (uint256 i; i < tokens.length; ++i) {
+            tokens[i].mint(address(this), 1);
+        }
+    }
+
+    function test_reportSupplyAdjustments_afterMint() public {
+        ercFacet(targetGateway).registerBridgeableToken(address(token));
         token.mint(address(this), 500);
 
-        (address[] memory tokens, int256[] memory deltas, uint256 count) =
-            ercFacet(targetGateway).getTokenSupplyDeltas(type(uint256).max);
+        (address[] memory tokens, int256[] memory deltas) = reportSupply(type(uint256).max);
 
-        assertEq(count, 1);
+        assertEq(tokens.length, 1);
         assertEq(tokens[0], address(token));
         assertEq(deltas[0], int256(500));
     }
 
-    function test_getTokenSupplyDeltas_noChange() public {
+    function test_reportSupplyAdjustments_noChange() public {
         ercFacet(targetGateway).registerBridgeableToken(address(token));
 
-        // No supply change since registration → count should be 0.
-        (,, uint256 count) = ercFacet(targetGateway).getTokenSupplyDeltas(type(uint256).max);
-        assertEq(count, 0);
+        (address[] memory tokens, int256[] memory deltas) = reportSupply(type(uint256).max);
+        assertEq(tokens.length, 0);
+        assertEq(deltas.length, 0);
     }
 
-    function test_getTokenSupplyDeltas_multipleTokens() public {
+    function test_reportSupplyAdjustments_multipleTokens() public {
         OwnableTestToken token2 = new OwnableTestToken("Other", "OTH", 6, address(this));
-
         ercFacet(targetGateway).registerBridgeableToken(address(token));
         ercFacet(targetGateway).registerBridgeableToken(address(token2));
-
-        // Mint on token A only.
         token.mint(address(this), 100);
+        token2.burn(address(this), 40);
 
-        (address[] memory tokens, int256[] memory deltas, uint256 count) =
-            ercFacet(targetGateway).getTokenSupplyDeltas(type(uint256).max);
+        (address[] memory tokens, int256[] memory deltas) = reportSupply(type(uint256).max);
 
-        // Only token A has a non-zero delta.
-        assertEq(count, 1);
+        assertEq(tokens.length, 2);
         assertEq(tokens[0], address(token));
         assertEq(deltas[0], int256(100));
+        assertEq(tokens[1], address(token2));
+        assertEq(deltas[1], int256(-40));
     }
 
-    function test_updateSupplySnapshots_resetsDeltas() public {
+    function test_reportSupplyAdjustments_storesTheSupplyRead() public {
         ercFacet(targetGateway).registerBridgeableToken(address(token));
         token.mint(address(this), 500);
 
-        (,, uint256 countBefore) = ercFacet(targetGateway).getTokenSupplyDeltas(type(uint256).max);
-        assertEq(countBefore, 1);
+        (address[] memory tokens, ) = reportSupply(type(uint256).max);
+        assertEq(tokens.length, 1);
 
-        ercFacet(targetGateway).updateSupplySnapshots(type(uint256).max);
-
-        (,, uint256 countAfter) = ercFacet(targetGateway).getTokenSupplyDeltas(type(uint256).max);
-        assertEq(countAfter, 0);
+        (tokens, ) = reportSupply(type(uint256).max);
+        assertEq(tokens.length, 0);
     }
 
-    function test_getTokenSupplyDeltas_skipsTokenWhoseRegistrationWaits() public {
+    function test_reportSupplyAdjustments_onlySystemActor() public {
+        vm.expectRevert(NotSystemActor.selector);
+        ercFacet(targetGateway).reportSupplyAdjustments(type(uint256).max);
+    }
+
+    function test_reportSupplyAdjustments_skipsTokenWhoseRegistrationWaits() public {
         uint256 period = targetGateway.getter().bottomUpCheckPeriod();
         uint256 height = (block.number / period + 1) * period;
         // A full batch at `height` makes the registration wait for the checkpoint at `height + period`.
@@ -657,53 +720,47 @@ contract GatewayDiamondErcTransferTest is Test, IntegrationTestBase {
         ercFacet(targetGateway).registerBridgeableToken(address(token));
         token.mint(address(this), 500);
 
-        (,, uint256 count) = ercFacet(targetGateway).getTokenSupplyDeltas(height);
-        assertEq(count, 0);
-        ercFacet(targetGateway).updateSupplySnapshots(height);
+        (address[] memory tokens, int256[] memory deltas) = reportSupply(height);
+        assertEq(tokens.length, 0);
 
-        (address[] memory tokens, int256[] memory deltas, uint256 laterCount) =
-            ercFacet(targetGateway).getTokenSupplyDeltas(height + period);
-        assertEq(laterCount, 1);
+        (tokens, deltas) = reportSupply(height + period);
+        assertEq(tokens.length, 1);
         assertEq(tokens[0], address(token));
         assertEq(deltas[0], int256(500));
     }
 
-    function test_getTokenSupplyDeltas_includesTokenAtRegistrationHeight() public {
-        // The checkpoint that carries a token's registration carries its supply delta and resets its snapshot.
+    function test_reportSupplyAdjustments_includesTokenAtRegistrationHeight() public {
+        // The checkpoint that carries a token's registration carries its supply adjustment.
         uint256 height = getNextEpoch(block.number, DEFAULT_CHECKPOINT_PERIOD);
         ercFacet(targetGateway).registerBridgeableToken(address(token));
         token.mint(address(this), 500);
 
-        (address[] memory tokens, int256[] memory deltas, uint256 count) =
-            ercFacet(targetGateway).getTokenSupplyDeltas(height);
-        assertEq(count, 1);
+        (address[] memory tokens, int256[] memory deltas) = reportSupply(height);
+        assertEq(tokens.length, 1);
         assertEq(tokens[0], address(token));
         assertEq(deltas[0], int256(500));
 
-        ercFacet(targetGateway).updateSupplySnapshots(height);
-
-        (,, uint256 countAfter) = ercFacet(targetGateway).getTokenSupplyDeltas(height);
-        assertEq(countAfter, 0);
+        (tokens, ) = reportSupply(height);
+        assertEq(tokens.length, 0);
     }
 
-    function test_updateSupplySnapshots_keepsSnapshotBelowRegistrationHeight() public {
-        // A checkpoint below the one that carries a token's registration leaves the token's supply snapshot unchanged.
+    function test_reportSupplyAdjustments_keepsSupplyBelowRegistrationHeight() public {
+        // A checkpoint below the one that carries a token's registration does not read the token.
         uint256 height = getNextEpoch(block.number, DEFAULT_CHECKPOINT_PERIOD);
         vm.roll(height);
         ercFacet(targetGateway).registerBridgeableToken(address(token));
         token.mint(address(this), 500);
 
-        ercFacet(targetGateway).updateSupplySnapshots(height);
+        (address[] memory tokens, int256[] memory deltas) = reportSupply(height);
+        assertEq(tokens.length, 0);
 
-        (address[] memory tokens, int256[] memory deltas, uint256 count) =
-            ercFacet(targetGateway).getTokenSupplyDeltas(height + DEFAULT_CHECKPOINT_PERIOD);
-        assertEq(count, 1);
+        (tokens, deltas) = reportSupply(height + DEFAULT_CHECKPOINT_PERIOD);
+        assertEq(tokens.length, 1);
         assertEq(tokens[0], address(token));
         assertEq(deltas[0], int256(500));
     }
 
-    function test_getTokenSupplyDeltas_skippedAndIncludedTokenInOneCall() public {
-        // In one checkpoint, a token's delta is included or skipped by the checkpoint that carries its registration.
+    function test_reportSupplyAdjustments_skippedAndIncludedTokenInOneCall() public {
         OwnableTestToken token2 = new OwnableTestToken("Other", "OTH", 6, address(this));
         uint256 height = getNextEpoch(block.number, DEFAULT_CHECKPOINT_PERIOD);
         ercFacet(targetGateway).registerBridgeableToken(address(token));
@@ -712,18 +769,149 @@ contract GatewayDiamondErcTransferTest is Test, IntegrationTestBase {
         token.mint(address(this), 100);
         token2.mint(address(this), 200);
 
-        (address[] memory tokens, int256[] memory deltas, uint256 count) =
-            ercFacet(targetGateway).getTokenSupplyDeltas(height);
-        assertEq(count, 1);
+        (address[] memory tokens, int256[] memory deltas) = reportSupply(height);
+        assertEq(tokens.length, 1);
         assertEq(tokens[0], address(token));
         assertEq(deltas[0], int256(100));
 
-        ercFacet(targetGateway).updateSupplySnapshots(height);
+        // The next checkpoint carries token2's registration; token3 is registered after the previous call.
+        OwnableTestToken token3 = new OwnableTestToken("Third", "THD", 6, address(this));
+        ercFacet(targetGateway).registerBridgeableToken(address(token3));
+        token3.mint(address(this), 300);
 
-        (tokens, deltas, count) = ercFacet(targetGateway).getTokenSupplyDeltas(height + DEFAULT_CHECKPOINT_PERIOD);
-        assertEq(count, 1);
+        (tokens, deltas) = reportSupply(height + DEFAULT_CHECKPOINT_PERIOD);
+        assertEq(tokens.length, 2);
         assertEq(tokens[0], address(token2));
         assertEq(deltas[0], int256(200));
+        assertEq(tokens[1], address(token3));
+        assertEq(deltas[1], int256(300));
+    }
+
+    function test_reportSupplyAdjustments_readsAtMost100TokensCyclically() public {
+        OwnableTestToken[] memory tokens = registerTokens(101);
+        mintAll(tokens);
+
+        // Indices 0-99.
+        (address[] memory reported, ) = reportSupply(type(uint256).max);
+        assertEq(reported.length, 100);
+        for (uint256 i; i < 100; ++i) {
+            assertEq(reported[i], address(tokens[i]));
+        }
+
+        // Indices 100, 0-98: only index 100 has a change.
+        (reported, ) = reportSupply(type(uint256).max);
+        assertEq(reported.length, 1);
+        assertEq(reported[0], address(tokens[100]));
+
+        // Indices 99, 100, 0-97: no token is read twice.
+        mintAll(tokens);
+        int256[] memory deltas;
+        (reported, deltas) = reportSupply(type(uint256).max);
+        assertEq(reported.length, 100);
+        assertEq(reported[0], address(tokens[99]));
+        assertEq(reported[1], address(tokens[100]));
+        for (uint256 i; i < 98; ++i) {
+            assertEq(reported[i + 2], address(tokens[i]));
+        }
+        for (uint256 i; i < 100; ++i) {
+            assertEq(deltas[i], int256(1));
+        }
+    }
+
+    function test_reportSupplyAdjustments_noChangeAdvancesTheCycle() public {
+        OwnableTestToken[] memory tokens = registerTokens(101);
+
+        (address[] memory reported, ) = reportSupply(type(uint256).max);
+        assertEq(reported.length, 0);
+
+        // The cycle continues at index 100.
+        mintAll(tokens);
+        (reported, ) = reportSupply(type(uint256).max);
+        assertEq(reported.length, 100);
+        assertEq(reported[0], address(tokens[100]));
+        for (uint256 i; i < 99; ++i) {
+            assertEq(reported[i + 1], address(tokens[i]));
+        }
+    }
+
+    function test_reportSupplyAdjustments_tokensOfTransfersFirst() public {
+        OwnableTestToken[] memory tokens = registerTokens(101);
+        // A checkpoint above every registration.
+        vm.roll(block.number + 20 * DEFAULT_CHECKPOINT_PERIOD);
+        uint256 height = getNextEpoch(block.number, DEFAULT_CHECKPOINT_PERIOD);
+        mintAll(tokens);
+
+        OwnableTestToken last = tokens[100];
+        last.approve(address(targetGateway), 10);
+        targetGateway.manager().transferErc(vm.addr(2), childSubnetId, address(last), 10);
+        assertEq(targetGateway.getter().bottomUpMsgBatch(height).msgs.length, 1);
+
+        (address[] memory reported, ) = reportSupply(height);
+        assertEq(reported.length, 101);
+        assertEq(reported[0], address(last));
+        for (uint256 i; i < 100; ++i) {
+            assertEq(reported[i + 1], address(tokens[i]));
+        }
+    }
+
+    function test_reportSupplyAdjustments_badTokensReportNothing() public {
+        MockSupplyToken tooLarge = new MockSupplyToken(1);
+        MockSupplyToken noData = new MockSupplyToken(1);
+        MockSupplyToken allGas = new MockSupplyToken(1);
+        ercFacet(targetGateway).registerBridgeableToken(address(token));
+        ercFacet(targetGateway).registerBridgeableToken(address(tooLarge));
+        ercFacet(targetGateway).registerBridgeableToken(address(noData));
+        ercFacet(targetGateway).registerBridgeableToken(address(allGas));
+        tooLarge.setSupply(2 ** 255);
+        noData.setMode(MockSupplyToken.Mode.NoData);
+        allGas.setMode(MockSupplyToken.Mode.AllGas);
+        token.mint(address(this), 500);
+
+        (address[] memory tokens, int256[] memory deltas) = reportSupply(type(uint256).max);
+        assertEq(tokens.length, 1);
+        assertEq(tokens[0], address(token));
+        assertEq(deltas[0], int256(500));
+
+        // A failed read leaves the stored supply.
+        tooLarge.setSupply(5);
+        (tokens, deltas) = reportSupply(type(uint256).max);
+        assertEq(tokens.length, 1);
+        assertEq(tokens[0], address(tooLarge));
+        assertEq(deltas[0], int256(4));
+    }
+
+    // =========================================================================
+    // registerBridgeableToken bounds
+    // =========================================================================
+
+    function bytesOfLength(uint256 length) internal pure returns (string memory) {
+        bytes memory b = new bytes(length);
+        for (uint256 i; i < length; ++i) {
+            b[i] = "a";
+        }
+        return string(b);
+    }
+
+    function test_registerBridgeableToken_rejectsOutOfBoundsMetadata() public {
+        string[4] memory names = [bytesOfLength(65), "", "Name", "Name"];
+        string[4] memory symbols = ["SYM", "SYM", bytesOfLength(33), ""];
+        for (uint256 i; i < 4; ++i) {
+            OwnableTestToken t = new OwnableTestToken(names[i], symbols[i], 18, address(this));
+            vm.expectRevert(InvalidTokenRegistration.selector);
+            ercFacet(targetGateway).registerBridgeableToken(address(t));
+        }
+
+        OwnableTestToken atBounds = new OwnableTestToken(bytesOfLength(64), bytesOfLength(32), 18, address(this));
+        ercFacet(targetGateway).registerBridgeableToken(address(atBounds));
+    }
+
+    function test_registerBridgeableToken_rejectsInitialSupplyAbove2pow255Minus1() public {
+        MockSupplyToken t = new MockSupplyToken(2 ** 255);
+        vm.expectRevert(InvalidTokenRegistration.selector);
+        ercFacet(targetGateway).registerBridgeableToken(address(t));
+
+        t.setSupply(2 ** 255 - 1);
+        ercFacet(targetGateway).registerBridgeableToken(address(t));
     }
 
     function test_registerBridgeableToken_initialSupplyInMessage() public {

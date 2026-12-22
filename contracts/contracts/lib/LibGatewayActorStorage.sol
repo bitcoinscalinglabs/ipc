@@ -98,8 +98,9 @@ struct GatewayActorStorage {
     /// @notice Address of the WrappedTokenFactory used for lazy WrappedToken deployment.
     address wrappedTokenFactory;
     /// @notice Iterable list of token addresses registered for bridging on this subnet.
-    ///         Used by getTokenSupplyDeltas() to scan totalSupply at checkpoint time.
     address[] registeredTokenAddresses;
+    /// @notice Index in `registeredTokenAddresses` of the first token whose supply the next checkpoint reads.
+    uint256 supplyReadStart;
     /// @notice Last checkpointed totalSupply per registered token.
     ///         Used to compute supply deltas (IPC:ETS) between checkpoints.
     mapping(address => uint256) lastCheckpointedSupply;

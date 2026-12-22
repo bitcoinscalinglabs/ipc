@@ -80,6 +80,7 @@ error InvalidFederationPayload();
 error TokenNotRegistered();
 error TokenMetadataNotFound();
 error NotTokenOwner();
+error InvalidTokenRegistration();
 error InsufficientTokenAllowance(uint256 required, uint256 actual);
 error InsufficientTokenBalance(uint256 required, uint256 actual);
 error ZeroTransferAmount();

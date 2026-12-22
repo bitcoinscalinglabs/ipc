@@ -5,12 +5,17 @@ import {GatewayActorModifiers} from "../lib/LibGatewayActorStorage.sol";
 import {TokenMetadata} from "../lib/LibGatewayActorStorage.sol";
 import {SubnetID, IPCAddress} from "../structs/Subnet.sol";
 import {SubnetIDHelper} from "../lib/SubnetIDHelper.sol";
-import {IpcEnvelope, IpcMsgKind} from "../structs/CrossNet.sol";
+import {IpcEnvelope, IpcMsgKind, BottomUpMsgBatch} from "../structs/CrossNet.sol";
 import {FvmAddressHelper} from "../lib/FvmAddressHelper.sol";
 import {LibGateway} from "../lib/LibGateway.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
-import {NotTokenOwner} from "../errors/IPCErrors.sol";
+import {NotTokenOwner, InvalidTokenRegistration} from "../errors/IPCErrors.sol";
+
+/// @dev Maximum number of registered tokens read cyclically per checkpoint, besides those of its ERC20 transfers.
+uint256 constant MAX_CYCLIC_SUPPLY_READS = 100;
+/// @dev Gas of one read of a token's total supply.
+uint256 constant SUPPLY_READ_GAS = 30000;
 
 /// @dev Minimal interface for tokens that expose an owner() function (EIP-173 / Ownable).
 interface IERC20Ownable {
@@ -52,6 +57,17 @@ contract GatewayErcFacet is GatewayActorModifiers {
         string memory symbol = IERC20Metadata(tokenAddress).symbol();
         uint8 dec = IERC20Metadata(tokenAddress).decimals();
         uint256 initialSupply = IERC20(tokenAddress).totalSupply();
+        uint256 nameLength = bytes(name).length;
+        uint256 symbolLength = bytes(symbol).length;
+        if (
+            nameLength == 0 ||
+            nameLength > 64 ||
+            symbolLength == 0 ||
+            symbolLength > 32 ||
+            initialSupply > uint256(type(int256).max)
+        ) {
+            revert InvalidTokenRegistration();
+        }
 
         s.registeredBridgeableTokens[tokenAddress] = true;
         s.registeredTokenAddresses.push(tokenAddress);
@@ -98,53 +114,100 @@ contract GatewayErcFacet is GatewayActorModifiers {
         s.tokenMetadata[key] = TokenMetadata({name: name, symbol: symbol, decimals: decimals});
     }
 
-    /// @notice Returns supply deltas for all registered tokens since the last checkpoint.
-    ///         Supply deltas of the registered tokens, for the IPC:ETS records of a checkpoint.
-    ///         Uses try/catch so a broken token contract cannot block checkpointing.
-    /// @param height   Height of the checkpoint; tokens whose registration a later checkpoint carries are skipped.
-    /// @return tokens  Array of token addresses (max-sized; first `count` entries are valid).
-    /// @return deltas  Corresponding signed deltas (positive = mint, negative = burn).
-    /// @return count   Number of valid entries (tokens with non-zero deltas).
-    function getTokenSupplyDeltas(
+    /// @notice Supply adjustments of the checkpoint at `height`: for each token read, the net change of its total
+    ///         supply since its previous read, if not 0. Reads first the home tokens of the checkpoint's ERC20
+    ///         transfers, then at most `MAX_CYCLIC_SUPPLY_READS` registered tokens from `supplyReadStart`,
+    ///         cyclically, each token at most once. Tokens whose registration a later checkpoint carries are not read.
+    /// @return tokens  The tokens with a supply adjustment.
+    /// @return deltas  Their supply adjustments (positive = mint, negative = burn).
+    function reportSupplyAdjustments(
         uint256 height
-    ) external view returns (address[] memory tokens, int256[] memory deltas, uint256 count) {
-        uint256 len = s.registeredTokenAddresses.length;
-        tokens = new address[](len);
-        deltas = new int256[](len);
-        count = 0;
+    ) external systemActorOnly returns (address[] memory tokens, int256[] memory deltas) {
+        address[] memory read = _transferTokens(height);
+        uint256 n = s.registeredTokenAddresses.length;
+        uint256 visits = n < MAX_CYCLIC_SUPPLY_READS ? n : MAX_CYCLIC_SUPPLY_READS;
+        tokens = new address[](read.length + visits);
+        deltas = new int256[](read.length + visits);
+        uint256 count;
 
-        for (uint256 i = 0; i < len; ) {
-            address token = s.registeredTokenAddresses[i];
-            try IERC20(token).totalSupply() returns (uint256 currentSupply) {
-                int256 delta = int256(currentSupply) - int256(s.lastCheckpointedSupply[token]);
-                if (delta != 0 && s.tokenRegistrationHeight[token] <= height) {
-                    tokens[count] = token;
-                    deltas[count] = delta;
-                    count++;
-                }
-            } catch {
-                // Skip broken tokens — don't block checkpointing.
+        for (uint256 i; i < read.length; ++i) {
+            count = _readSupply(read[i], height, tokens, deltas, count);
+        }
+        uint256 start = s.supplyReadStart;
+        for (uint256 j; j < visits; ++j) {
+            address token = s.registeredTokenAddresses[(start + j) % n];
+            if (!_contains(read, token)) {
+                count = _readSupply(token, height, tokens, deltas, count);
             }
-            unchecked { ++i; }
+        }
+        if (n != 0) {
+            s.supplyReadStart = (start + visits) % n;
+        }
+
+        assembly ("memory-safe") {
+            mstore(tokens, count)
+            mstore(deltas, count)
         }
     }
 
-    /// @notice Updates stored supply snapshots to current totalSupply values.
-    ///         Sets the supply snapshots to the current total supplies.
-    ///         Uses try/catch so a broken token contract cannot block checkpointing.
-    /// @param height Height of the checkpoint; tokens whose registration a later checkpoint carries are skipped.
-    function updateSupplySnapshots(uint256 height) external {
-        uint256 len = s.registeredTokenAddresses.length;
-        for (uint256 i = 0; i < len; ) {
-            address token = s.registeredTokenAddresses[i];
-            try IERC20(token).totalSupply() returns (uint256 currentSupply) {
-                if (s.tokenRegistrationHeight[token] <= height) {
-                    s.lastCheckpointedSupply[token] = currentSupply;
-                }
-            } catch {
-                // Skip broken tokens.
+    /// @dev The registered home tokens of the ERC20 transfers in the batch at `height` whose home subnet is this
+    ///      subnet, each once, in message order.
+    function _transferTokens(uint256 height) private view returns (address[] memory read) {
+        (bool exists, BottomUpMsgBatch storage batch) = LibGateway.getBottomUpMsgBatch(height);
+        uint256 msgCount = exists ? batch.msgs.length : 0;
+        read = new address[](msgCount);
+        uint256 count;
+        bytes32 home = keccak256(abi.encode(s.networkName));
+        for (uint256 i; i < msgCount; ++i) {
+            IpcEnvelope storage m = batch.msgs[i];
+            if (m.kind != IpcMsgKind.ErcTransfer) continue;
+            (SubnetID memory homeSubnet, address token, ) = abi.decode(m.message, (SubnetID, address, uint256));
+            if (keccak256(abi.encode(homeSubnet)) != home || !s.registeredBridgeableTokens[token]) continue;
+            if (!_contains(read, token)) {
+                read[count++] = token;
             }
-            unchecked { ++i; }
         }
+        assembly ("memory-safe") {
+            mstore(read, count)
+        }
+    }
+
+    /// @dev Reads the total supply of `token` and, if it changed since the previous read, appends the change at
+    ///      `count` and stores the new supply. A failed read (call failure, fewer than 32 bytes returned, a value
+    ///      above `type(int256).max`) reports nothing.
+    function _readSupply(
+        address token,
+        uint256 height,
+        address[] memory tokens,
+        int256[] memory deltas,
+        uint256 count
+    ) private returns (uint256) {
+        if (s.tokenRegistrationHeight[token] > height) return count;
+
+        bytes4 selector = IERC20.totalSupply.selector;
+        bool ok;
+        uint256 supply;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, selector)
+            ok := staticcall(SUPPLY_READ_GAS, token, ptr, 4, ptr, 32)
+            ok := and(ok, gt(returndatasize(), 31))
+            supply := mload(ptr)
+        }
+        if (!ok || supply > uint256(type(int256).max)) return count;
+
+        int256 delta = int256(supply) - int256(s.lastCheckpointedSupply[token]);
+        if (delta == 0) return count;
+        s.lastCheckpointedSupply[token] = supply;
+        tokens[count] = token;
+        deltas[count] = delta;
+        return count + 1;
+    }
+
+    function _contains(address[] memory list, address token) private pure returns (bool) {
+        for (uint256 i; i < list.length; ++i) {
+            if (list[i] == token) return true;
+        }
+        return false;
     }
 }

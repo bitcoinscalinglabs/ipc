@@ -24,6 +24,11 @@ import {EnumerableSet} from "@openzeppelin/contracts/utils/structs/EnumerableSet
 
 string constant ERR_CHILD_SUBNET_NOT_ALLOWED = "Subnet does not allow child subnets";
 
+/// @dev 546 sat in wei, the largest dust limit of any Bitcoin address type.
+uint256 constant LARGEST_DUST_LIMIT = 546e10;
+/// @dev 330 sat in wei, the dust limit of a P2TR output.
+uint256 constant P2TR_DUST_LIMIT = 330e10;
+
 contract GatewayManagerFacet is GatewayActorModifiers, ReentrancyGuard {
     using FilAddress for address payable;
     using SubnetIDHelper for SubnetID;
@@ -205,15 +210,19 @@ contract GatewayManagerFacet is GatewayActorModifiers, ReentrancyGuard {
         LibGateway.commitTopDownMsg(crossMsg);
     }
 
+    /// @dev Reverts unless the value is a whole number of satoshis and at least `minimum`.
+    function checkValue(uint256 minimum) private view {
+        if (msg.value < minimum || msg.value % 1e10 != 0) {
+            revert InvalidXnetMessage(InvalidXnetMessageReason.Value);
+        }
+    }
+
     /// @notice release() burns the received value locally in subnet and commits a bottom-up message to release the assets in the parent.
     ///         The local supply of a subnet is always the native coin, so this method doesn't have to deal with tokens.
     ///
     /// @param to: the address to which to credit funds in the parent subnet.
     function release(FvmAddress calldata to) external payable {
-        if (msg.value == 0) {
-            // prevent spamming if there's no value to release.
-            revert InvalidXnetMessage(InvalidXnetMessageReason.Value);
-        }
+        checkValue(LARGEST_DUST_LIMIT);
         IpcEnvelope memory crossMsg = CrossMsgHelper.createReleaseMsg({
             subnet: s.networkName,
             signer: msg.sender,
@@ -233,10 +242,7 @@ contract GatewayManagerFacet is GatewayActorModifiers, ReentrancyGuard {
     /// @param to: the address to which to credit funds in the destination subnet.
     /// @param dstSubnet: the destination subnet.
     function transfer(FvmAddress calldata to, SubnetID calldata dstSubnet) external payable {
-        if (msg.value == 0) {
-            // prevent spamming if there's no value to release.
-            revert InvalidXnetMessage(InvalidXnetMessageReason.Value);
-        }
+        checkValue(P2TR_DUST_LIMIT);
 
         IpcEnvelope memory crossMsg = CrossMsgHelper.createTransferMsg({
             from: IPCAddress({subnetId: s.networkName, rawAddress: FvmAddressHelper.from(msg.sender)}),

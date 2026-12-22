@@ -1644,20 +1644,40 @@ fn gen_checkpoint_psbt_params(
         match msg.kind {
             ipc_api::cross::IpcMsgKind::Transfer => {
                 let mut destination_subnet = msg.to.subnet()?;
-                if destination_subnet.is_root() {
-                    // Release
-                    releases.push(json!({
-                        "amount": ipc_api::token_amount_to_satoshi(msg.value)?,
-                        "address": ipc_api::address::bitcoin_address_from_fvm_address(&msg.to.raw_addr()?)?,
-                    }));
-                } else {
-                    //TODO(btc): The following is because the contracts do not return the correct network type
-                    destination_subnet.root_network_type = NetworkType::Btc;
-                    transfers.push(json!({
-                        "amount": ipc_api::token_amount_to_satoshi(msg.value)?,
-                        "destination_subnet_id": destination_subnet.to_string(),
-                        "subnet_user_address": ipc_api::address::to_eth_address(&msg.to.raw_addr()?)?
-                    }));
+                let is_withdrawal = destination_subnet.is_root();
+                //TODO(btc): The following is because the contracts do not return the correct network type
+                destination_subnet.root_network_type = NetworkType::Btc;
+                // A withdrawal or transfer that cannot be converted is left out of the checkpoint.
+                let entry = (|| -> anyhow::Result<_> {
+                    let amount = ipc_api::token_amount_to_satoshi(msg.value.clone())?;
+                    let to = msg.to.raw_addr()?;
+                    Ok(if is_withdrawal {
+                        json!({
+                            "amount": amount,
+                            "address": ipc_api::address::bitcoin_address_from_fvm_address(&to)?,
+                        })
+                    } else {
+                        let user = ipc_api::address::to_eth_address(&to)?
+                            .ok_or_else(|| anyhow!("not an Ethereum address: {to}"))?;
+                        json!({
+                            "amount": amount,
+                            "destination_subnet_id": destination_subnet.to_string(),
+                            "subnet_user_address": user,
+                        })
+                    })
+                })();
+                match entry {
+                    Ok(entry) if is_withdrawal => releases.push(entry),
+                    Ok(entry) => transfers.push(entry),
+                    Err(e) => tracing::warn!(
+                        nonce = msg.nonce,
+                        "leaving out a {} that cannot be converted: {e:#}",
+                        if is_withdrawal {
+                            "withdrawal"
+                        } else {
+                            "transfer"
+                        }
+                    ),
                 }
             }
             ipc_api::cross::IpcMsgKind::Call => {
@@ -2637,6 +2657,54 @@ pub(crate) mod tests {
                 { "txid": txid, "vout": 0, "signatures": [hex::encode([1; 64])] },
                 { "txid": txid, "vout": 1, "signatures": [hex::encode([2; 64]), hex::encode([3; 64])] },
             ])
+        );
+    }
+
+    #[test]
+    fn gen_checkpoint_psbt_params_leave_out_withdrawals_and_transfers_that_cannot_be_converted() {
+        use fvm_shared::address::Address;
+        use ipc_api::address::IPCAddress;
+        use ipc_api::cross::{IpcEnvelope, IpcMsgKind};
+
+        let envelope = |subnet: &SubnetID, to: &Address, nonce| IpcEnvelope {
+            kind: IpcMsgKind::Transfer,
+            to: IPCAddress::new(subnet, to).unwrap(),
+            value: ipc_api::token_amount_from_satoshi(1000u64),
+            from: IPCAddress::new(&test_subnet_id(), &Address::new_id(100)).unwrap(),
+            message: vec![],
+            nonce,
+        };
+        let root = SubnetID::new_root(4);
+        let bitcoin_address = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+        let btc = ipc_api::address::fvm_address_from_bitcoin_address(bitcoin_address).unwrap();
+        let evm = Address::new_delegated(10, &[7u8; 20]).unwrap();
+        let eam = Address::new_id(10);
+
+        let mut checkpoint = checkpoint_at_30(0);
+        checkpoint.msgs = vec![
+            envelope(&root, &btc, 0),
+            envelope(&root, &evm, 1),
+            envelope(&test_subnet_id(), &evm, 2),
+            envelope(&test_subnet_id(), &btc, 3),
+            envelope(&test_subnet_id(), &eam, 4),
+        ];
+        let params =
+            gen_checkpoint_psbt_params(&test_subnet_id(), checkpoint, vec![], 1090, Some(1089))
+                .unwrap();
+
+        assert_eq!(
+            params["withdrawals"],
+            json!([{ "amount": 1000, "address": bitcoin_address }])
+        );
+        let mut destination = test_subnet_id();
+        destination.root_network_type = NetworkType::Btc;
+        assert_eq!(
+            params["transfers"],
+            json!([{
+                "amount": 1000,
+                "destination_subnet_id": destination.to_string(),
+                "subnet_user_address": format!("{:?}", ethers::types::H160::from([7u8; 20])),
+            }])
         );
     }
 

@@ -96,13 +96,13 @@ contract MultiSubnetTest is Test, IntegrationTestBase {
             path: nativeSubnetPath
         });
 
-        token = new ERC20PresetFixedSupply("TestToken", "TEST", 1_000_000, address(this));
+        token = new ERC20PresetFixedSupply("TestToken", "TEST", 1e30, address(this));
         tokenSubnet = createTokenSubnet(address(token), address(rootGateway), rootSubnetName);
 
-        deflationaryToken = new ERC20Deflationary("DeflationaryToken", "DFT", 1_000_000, address(this), 50);
+        deflationaryToken = new ERC20Deflationary("DeflationaryToken", "DFT", 1e30, address(this), 50);
         deflationaryTokenSubnet = createTokenSubnet(address(deflationaryToken), address(rootGateway), rootSubnetName);
 
-        inflationaryToken = new ERC20Inflationary("InflationaryToken", "IFT", 1_000_000, address(this), 100);
+        inflationaryToken = new ERC20Inflationary("InflationaryToken", "IFT", 1e30, address(this), 100);
         inflationaryTokenSubnet = createTokenSubnet(address(inflationaryToken), address(rootGateway), rootSubnetName);
 
         nilToken = new ERC20Nil("NilToken", "NFT", 1_000_000, address(this));
@@ -340,7 +340,7 @@ contract MultiSubnetTest is Test, IntegrationTestBase {
     function testMultiSubnet_DeflationaryErc20_ReleaseFromChildToParent() public {
         address caller = address(new MockIpcContract());
         address recipient = address(new MockIpcContractPayable());
-        uint256 amount = 4096;
+        uint256 amount = 4 * 546e10;
 
         deflationaryToken.transfer(caller, amount);
         assertEq(deflationaryToken.balanceOf(caller), amount / 2);
@@ -394,7 +394,7 @@ contract MultiSubnetTest is Test, IntegrationTestBase {
     function testMultiSubnet_InflationaryErc20_ReleaseFromChildToParent() public {
         address caller = address(new MockIpcContract());
         address recipient = address(new MockIpcContractPayable());
-        uint256 amount = 4096;
+        uint256 amount = 546e10;
 
         inflationaryToken.transfer(caller, amount);
         vm.prank(caller);
@@ -590,7 +590,7 @@ contract MultiSubnetTest is Test, IntegrationTestBase {
     function testMultiSubnet_Native_ReleaseFromChildToParent() public {
         address caller = address(new MockIpcContract());
         address recipient = address(new MockIpcContractPayable());
-        uint256 amount = 3;
+        uint256 amount = 546e10;
 
         vm.deal(nativeSubnet.subnetActorAddr, DEFAULT_COLLATERAL_AMOUNT);
         vm.deal(caller, 1 ether);
@@ -746,10 +746,10 @@ contract MultiSubnetTest is Test, IntegrationTestBase {
     function testMultiSubnet_Native_NonPayable_ReleaseFromChildToParentFails() public {
         address caller = address(new MockIpcContract());
         address recipient = address(new MockIpcContractFallback());
-        uint256 amount = 3;
+        uint256 amount = 546e10;
 
         vm.deal(nativeSubnet.subnetActorAddr, DEFAULT_COLLATERAL_AMOUNT);
-        vm.deal(caller, 6);
+        vm.deal(caller, 1 ether);
 
         vm.prank(nativeSubnet.subnetActorAddr);
         registerSubnetGW(DEFAULT_COLLATERAL_AMOUNT, nativeSubnet.subnetActorAddr, rootSubnet.gateway);
@@ -773,10 +773,10 @@ contract MultiSubnetTest is Test, IntegrationTestBase {
     function testMultiSubnet_Native_ReleaseFromChildToParent_DifferentFunderAndSenderInParent() public {
         address caller = address(new MockIpcContract());
         address recipient = address(new MockIpcContractPayable());
-        uint256 amount = 3;
+        uint256 amount = 546e10;
 
         vm.deal(nativeSubnet.subnetActorAddr, DEFAULT_COLLATERAL_AMOUNT);
-        vm.deal(caller, 6);
+        vm.deal(caller, 1 ether);
 
         vm.prank(nativeSubnet.subnetActorAddr);
         registerSubnetGW(DEFAULT_COLLATERAL_AMOUNT, nativeSubnet.subnetActorAddr, rootSubnet.gateway);
@@ -939,7 +939,7 @@ contract MultiSubnetTest is Test, IntegrationTestBase {
     function testMultiSubnet_Erc20_ReleaseFromChildToParent() public {
         address caller = address(new MockIpcContract());
         address recipient = address(new MockIpcContractPayable());
-        uint256 amount = 3;
+        uint256 amount = 546e10;
 
         token.transfer(caller, amount);
         vm.prank(caller);
@@ -971,7 +971,7 @@ contract MultiSubnetTest is Test, IntegrationTestBase {
     function testMultiSubnet_Erc20_Transfer_NonPayable_ReleaseFromChildToParent() public {
         address caller = address(new MockIpcContract());
         address recipient = address(new MockIpcContractFallback());
-        uint256 amount = 3;
+        uint256 amount = 546e10;
 
         token.transfer(caller, amount);
         vm.prank(caller);

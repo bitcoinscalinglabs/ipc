@@ -111,36 +111,17 @@ impl<DB: Blockstore + Clone> GatewayCaller<DB> {
         Ok(batch)
     }
 
-    /// Read supply deltas, since the last checkpoint, of the registered ERC20 tokens whose
-    /// registration the checkpoint at `height` or an earlier one carries.
-    /// Returns (tokens, deltas) where deltas are signed (positive=mint, negative=burn).
-    pub fn get_token_supply_deltas(
+    /// Supply adjustments of the checkpoint at `height`, as (token, delta) with delta positive for a
+    /// mint and negative for a burn; stores the supplies read as the new baselines.
+    pub fn report_supply_adjustments(
         &self,
         state: &mut FvmExecState<DB>,
         height: u64,
     ) -> anyhow::Result<Vec<(ethers::types::Address, ethers::types::I256)>> {
-        let (tokens, deltas, count) = self
-            .erc
-            .call(state, |c| c.get_token_supply_deltas(et::U256::from(height)))?;
-        Ok(tokens
-            .into_iter()
-            .zip(deltas)
-            .take(count.as_usize())
-            .filter(|(_, delta)| !delta.is_zero())
-            .collect())
-    }
-
-    /// Update stored supply snapshots to current totalSupply values.
-    /// Must be called after get_token_supply_deltas, with the same `height`, so the next
-    /// checkpoint starts fresh.
-    pub fn update_supply_snapshots(
-        &self,
-        state: &mut FvmExecState<DB>,
-        height: u64,
-    ) -> anyhow::Result<()> {
-        self.erc
-            .call(state, |c| c.update_supply_snapshots(et::U256::from(height)))
-            .context("failed to update supply snapshots")
+        let (tokens, deltas) = self.erc.call(state, |c| {
+            c.report_supply_adjustments(et::U256::from(height))
+        })?;
+        Ok(tokens.into_iter().zip(deltas).collect())
     }
 
     /// Insert a new checkpoint at the period boundary.

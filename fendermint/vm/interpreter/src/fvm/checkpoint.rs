@@ -67,18 +67,13 @@ where
         return Ok(None);
     };
 
-    // Collect ERC20 supply adjustments (IPC:ETS).
-    // We snapshot totalSupply() for each registered token once per checkpoint period,
-    // compute the delta from the previous snapshot, and append the results to msgs.
+    // Collect ERC20 supply adjustments (IPC:ETS) and append them to msgs.
     let supply_deltas = gateway
-        .get_token_supply_deltas(state, height.value())
-        .context("failed to get token supply deltas")?;
+        .report_supply_adjustments(state, height.value())
+        .context("failed to report supply adjustments")?;
     let mut supply_adjustment_bytes = 0;
     if !supply_deltas.is_empty() {
         let delta_count = supply_deltas.len();
-        gateway
-            .update_supply_snapshots(state, height.value())
-            .context("failed to update supply snapshots")?;
 
         let empty_subnet_id = checkpoint::SubnetID {
             root: 0,
