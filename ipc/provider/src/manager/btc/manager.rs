@@ -1463,6 +1463,14 @@ impl BottomUpCheckpointRelayer for BtcSubnetManager {
             ));
         }
 
+        let already_held = &data["result"]["already_held"];
+        if already_held
+            .as_array()
+            .is_some_and(|txids| !txids.is_empty())
+        {
+            tracing::info!("transactions already held by the Bitcoin L1 node: {already_held}");
+        }
+
         let current_height = self.chain_head_height().await?;
 
         tracing::info!("checkpoint submitted on btc at height: {current_height:}");
@@ -2546,7 +2554,7 @@ fn abi_decode_erc_supply_delta_msg(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn test_subnet_id() -> SubnetID {
@@ -2558,7 +2566,7 @@ mod tests {
 
     /// A checkpoint at subnet height 30 that carries `slash_pre_signature_count` slash
     /// pre-signatures.
-    fn checkpoint_at_30(slash_pre_signature_count: u64) -> BottomUpCheckpoint {
+    pub(crate) fn checkpoint_at_30(slash_pre_signature_count: u64) -> BottomUpCheckpoint {
         use ipc_api::checkpoint::consensus::{AggregatedStats, CompressedSummary};
         BottomUpCheckpoint {
             subnet_id: test_subnet_id(),
@@ -2734,7 +2742,7 @@ mod tests {
     /// A manager whose provider answers `getconfirmedcount` with 7, and every other method with
     /// the error of a monitor that has not processed the Bitcoin height for its first `behind`
     /// calls, then with `answer`. Also returns the requests of those calls.
-    fn provider_mock(behind: usize, answer: Value) -> (BtcSubnetManager, Requests) {
+    pub(crate) fn provider_mock(behind: usize, answer: Value) -> (BtcSubnetManager, Requests) {
         slow_provider_mock(behind, answer, std::time::Duration::ZERO)
     }
 

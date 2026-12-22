@@ -248,11 +248,6 @@ impl BottomUpCheckpointManager {
                                     height,
                                     hash: HexEncodableBlockHash(hash),
                                 });
-                            })
-                            .inspect_err(|err| {
-                                tracing::warn!(
-                                    "Fail to submit checkpoint at height {height}: {err}"
-                                );
                             });
 
                     drop(submission_permit);
@@ -302,10 +297,12 @@ impl BottomUpCheckpointManager {
             )
             .await
             .map_err(|e| {
-                anyhow!(
+                let e = anyhow!(
                     "cannot submit bottom up checkpoint at height {} due to: {e}",
                     event.height
-                )
+                );
+                tracing::error!("{e}");
+                e
             })?;
 
         tracing::info!(
@@ -314,5 +311,107 @@ impl BottomUpCheckpointManager {
             epoch
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manager::btc::tests::{checkpoint_at_30, provider_mock};
+    use fvm_shared::econ::TokenAmount;
+    use ipc_api::checkpoint::{BitcoinCheckpointSignatureQuorum, BitcoinTx, UnsignedPsbt};
+    use serde_json::json;
+
+    /// The text logged at level info and above.
+    #[derive(Clone, Default)]
+    struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The checkpoint at subnet height 30 submitted to a provider that gives `answer`: the
+    /// result and the log text.
+    async fn submit(answer: serde_json::Value) -> (Result<()>, String) {
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let (manager, _) = provider_mock(0, answer);
+        let bundle = BottomUpCheckpointBundle {
+            checkpoint: checkpoint_at_30(0),
+            signatures: vec![],
+            signatories: vec![],
+            bitcoin_signatures: Some(BitcoinCheckpointSignatureQuorum {
+                unsigned_psbt: UnsignedPsbt(String::new()),
+                signatures: vec![],
+                transfer_tx: BitcoinTx(String::new()),
+            }),
+        };
+        let event = QuorumReachedEvent {
+            obj_kind: 0,
+            height: 30,
+            obj_hash: vec![],
+            quorum_weight: TokenAmount::from_atto(0),
+        };
+        let result = BottomUpCheckpointManager::submit_checkpoint(
+            Arc::new(Box::new(manager)),
+            None,
+            bundle,
+            event,
+        )
+        .await;
+        drop(guard);
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        (result, text)
+    }
+
+    /// A checkpoint that the Bitcoin L1 node holds with a new batch-transfer transaction, and both
+    /// held: info. An input of the checkpoint spent by another transaction: error naming it.
+    #[tokio::test]
+    async fn the_relayer_logs_info_for_a_submitted_checkpoint_and_error_for_a_spent_input() {
+        for held in [json!(["c1"]), json!(["c1", "b1"])] {
+            let answer = json!({"jsonrpc": "2.0", "id": 1, "result": {
+                "txid": "c1", "batch_transfer_txid": "b1", "already_held": held
+            }});
+            let (result, logs) = submit(answer).await;
+            result.unwrap();
+            assert!(!logs.contains("ERROR"), "{logs}");
+            for message in [
+                "already held by the Bitcoin L1 node",
+                "checkpoint submitted on btc",
+            ] {
+                assert!(
+                    logs.lines()
+                        .any(|l| l.contains(" INFO ") && l.contains(message)),
+                    "{logs}"
+                );
+            }
+        }
+
+        let answer = json!({"jsonrpc": "2.0", "id": 1, "error": {
+            "code": -32603,
+            "message": "Error sending transaction c1 to Bitcoin network: input spent: a1:0 by transaction d1"
+        }});
+        let (result, logs) = submit(answer).await;
+        assert!(result.is_err());
+        assert!(
+            logs.lines()
+                .any(|l| l.contains("ERROR") && l.contains("by transaction d1")),
+            "{logs}"
+        );
+        assert!(!logs.contains("checkpoint submitted"), "{logs}");
     }
 }
