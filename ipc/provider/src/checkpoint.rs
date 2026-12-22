@@ -237,18 +237,9 @@ impl BottomUpCheckpointManager {
                     .unwrap();
 
                 all_submit_tasks.push(tokio::task::spawn(async move {
-                    let height = event.height;
-                    let hash = bundle.checkpoint.block_hash.clone();
-
                     let result =
                         Self::submit_checkpoint(parent_handler_clone, submitter, bundle, event)
-                            .await
-                            .inspect(|_| {
-                                emit(CheckpointSubmitted {
-                                    height,
-                                    hash: HexEncodableBlockHash(hash),
-                                });
-                            });
+                            .await;
 
                     drop(submission_permit);
                     result
@@ -287,7 +278,8 @@ impl BottomUpCheckpointManager {
             );
         };
 
-        let epoch = parent_handler
+        let hash = bundle.checkpoint.block_hash.clone();
+        let epoch = match parent_handler
             .submit_checkpoint(
                 &submitter,
                 bundle.checkpoint,
@@ -296,21 +288,43 @@ impl BottomUpCheckpointManager {
                 bundle.bitcoin_signatures,
             )
             .await
-            .map_err(|e| {
+        {
+            Ok(epoch) => epoch,
+            Err(e) if e.downcast_ref::<SignaturesMissing>().is_some() => {
+                tracing::info!("bottom up checkpoint at height {}: {e}", event.height);
+                return Ok(());
+            }
+            Err(e) => {
                 let e = anyhow!(
                     "cannot submit bottom up checkpoint at height {} due to: {e}",
                     event.height
                 );
                 tracing::error!("{e}");
-                e
-            })?;
+                return Err(e);
+            }
+        };
 
         tracing::info!(
             "submitted bottom up checkpoint({}) in parent at height {}",
             event.height,
             epoch
         );
+        emit(CheckpointSubmitted {
+            height: event.height,
+            hash: HexEncodableBlockHash(hash),
+        });
         Ok(())
+    }
+}
+
+/// The Bitcoin signatures of a checkpoint have not reached the threshold of every input yet:
+/// the relayer submits nothing and asks again at its next pass.
+#[derive(Debug)]
+pub struct SignaturesMissing(pub String);
+
+impl std::fmt::Display for SignaturesMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "waiting for signatures: {}", self.0)
     }
 }
 
@@ -319,7 +333,9 @@ mod tests {
     use super::*;
     use crate::manager::btc::tests::{checkpoint_at_30, provider_mock};
     use fvm_shared::econ::TokenAmount;
-    use ipc_api::checkpoint::{BitcoinCheckpointSignatureQuorum, BitcoinTx, UnsignedPsbt};
+    use ipc_api::checkpoint::{
+        BitcoinCheckpointSignatureQuorum, BitcoinSignature, BitcoinTx, UnsignedPsbt,
+    };
     use serde_json::json;
 
     /// The text logged at level info and above.
@@ -337,9 +353,12 @@ mod tests {
         }
     }
 
-    /// The checkpoint at subnet height 30 submitted to a provider that gives `answer`: the
-    /// result and the log text.
-    async fn submit(answer: serde_json::Value) -> (Result<()>, String) {
+    /// The checkpoint at subnet height 30, with the Bitcoin signatures `signatures`, submitted to
+    /// a provider that gives `answer`: the result, the log text and the number of provider calls.
+    async fn submit(
+        answer: serde_json::Value,
+        signatures: Vec<BitcoinSignature>,
+    ) -> (Result<()>, String, usize) {
         let logs = Logs::default();
         let writer = logs.clone();
         let guard = tracing::subscriber::set_default(
@@ -349,14 +368,14 @@ mod tests {
                 .with_writer(move || writer.clone())
                 .finish(),
         );
-        let (manager, _) = provider_mock(0, answer);
+        let (manager, requests) = provider_mock(0, answer);
         let bundle = BottomUpCheckpointBundle {
             checkpoint: checkpoint_at_30(0),
             signatures: vec![],
             signatories: vec![],
             bitcoin_signatures: Some(BitcoinCheckpointSignatureQuorum {
                 unsigned_psbt: UnsignedPsbt(String::new()),
-                signatures: vec![],
+                signatures,
                 transfer_tx: BitcoinTx(String::new()),
             }),
         };
@@ -375,7 +394,8 @@ mod tests {
         .await;
         drop(guard);
         let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-        (result, text)
+        let calls = requests.lock().unwrap().len();
+        (result, text, calls)
     }
 
     /// A checkpoint that the provider submitted or found held, with or without its batch-transfer
@@ -388,7 +408,7 @@ mod tests {
             let answer = json!({"jsonrpc": "2.0", "id": 1, "result": {
                 "txid": "c1", "batch_transfer_txid": "b1", "already_held": held
             }});
-            let (result, logs) = submit(answer).await;
+            let (result, logs, _) = submit(answer, vec![vec![1; 64]]).await;
             result.unwrap();
             assert!(!logs.contains("ERROR"), "{held}: {logs}");
             let mut messages = vec![
@@ -417,7 +437,7 @@ mod tests {
                 "code": -32603,
                 "message": message
             }});
-            let (result, logs) = submit(answer).await;
+            let (result, logs, _) = submit(answer, vec![vec![1; 64]]).await;
             assert!(result.is_err(), "{message}");
             let lines: Vec<&str> = logs.lines().filter(|l| l.contains(&message)).collect();
             assert!(!lines.is_empty(), "{message}: {logs}");
@@ -427,5 +447,49 @@ mod tests {
             );
             assert!(!logs.contains("checkpoint submitted"), "{message}: {logs}");
         }
+    }
+
+    /// A checkpoint whose checkpoint signatures reached the quorum: while the subnet holds no
+    /// Bitcoin signatures the relayer does not call the provider, and while they are below the
+    /// threshold of an input the provider answers a wait. Both are logged at info, not as an
+    /// error, and nothing is submitted. Once they reach the threshold, the next pass submits it.
+    #[tokio::test]
+    async fn the_relayer_waits_at_info_for_bitcoin_signatures_below_the_threshold() {
+        let submitted = json!({"jsonrpc": "2.0", "id": 1, "result": {
+            "txid": "c1", "batch_transfer_txid": "b1", "already_held": []
+        }});
+        let (result, logs, calls) = submit(submitted.clone(), vec![]).await;
+        result.unwrap();
+        assert_eq!(calls, 0);
+        assert!(!logs.contains("ERROR"), "{logs}");
+        assert!(!logs.contains("submitted"), "{logs}");
+        assert!(
+            logs.lines()
+                .any(|l| l.contains(" INFO ") && l.contains("waiting for signatures")),
+            "{logs}"
+        );
+
+        let wait = json!({"jsonrpc": "2.0", "id": 1, "error": {
+            "code": -32005,
+            "message": "signatures missing: input 1 power 2 of 3"
+        }});
+        let (result, logs, calls) = submit(wait, vec![vec![1; 64]]).await;
+        result.unwrap();
+        assert_eq!(calls, 1);
+        assert!(!logs.contains("ERROR"), "{logs}");
+        assert!(!logs.contains("submitted"), "{logs}");
+        assert!(
+            logs.lines()
+                .any(|l| l.contains(" INFO ") && l.contains("input 1 power 2 of 3")),
+            "{logs}"
+        );
+
+        let (result, logs, calls) = submit(submitted, vec![vec![1; 64]]).await;
+        result.unwrap();
+        assert_eq!(calls, 1);
+        assert!(
+            logs.contains("submitted bottom up checkpoint(30) in parent at height 7"),
+            "{logs}"
+        );
     }
 }

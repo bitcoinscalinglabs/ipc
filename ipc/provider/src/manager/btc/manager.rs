@@ -27,6 +27,7 @@ use ipc_api::{ethers_address_to_fil_address, token_amount_from_satoshi, token_am
 use reqwest::Client;
 use serde_json::{json, Value};
 
+use crate::checkpoint::SignaturesMissing;
 use crate::config::subnet::SubnetConfig;
 use crate::config::Subnet;
 use crate::lotus::message::ipc::SubnetInfo;
@@ -55,6 +56,8 @@ use num_traits::Zero;
 
 /// JSON-RPC error code for a Bitcoin height that the monitor has not processed
 const MONITOR_BEHIND: i64 = -32004;
+/// The provider's answer while the signatures of an input are below its threshold.
+const SIGNATURES_MISSING: i64 = -32005;
 /// Methods that send a Bitcoin transaction, requested again while the answer is `MONITOR_BEHIND`
 const RETRIED_METHODS: [&str; 7] = [
     "createsubnet",
@@ -1409,6 +1412,11 @@ impl BottomUpCheckpointRelayer for BtcSubnetManager {
                 ));
             }
         };
+        if bitcoin_signatures.signatures.is_empty() {
+            return Err(anyhow::Error::msg(SignaturesMissing(
+                "the subnet holds no Bitcoin signatures".to_owned(),
+            )));
+        }
 
         let signatures_json = chunked_signatures(bitcoin_signatures.signatures);
 
@@ -1451,6 +1459,9 @@ impl BottomUpCheckpointRelayer for BtcSubnetManager {
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("Unknown error");
+            if code == SIGNATURES_MISSING {
+                return Err(anyhow::Error::msg(SignaturesMissing(message.to_owned())));
+            }
             let error_data = err_obj
                 .get("data")
                 .and_then(Value::as_str)
