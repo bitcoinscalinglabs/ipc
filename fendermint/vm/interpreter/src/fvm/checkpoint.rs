@@ -978,53 +978,117 @@ mod tests {
 
     use super::{checkpoint::GetSlashOutputReturn, getter, PowerTable, PowerUpdates};
 
-    #[test]
-    fn checkpoint_data_leave_out_messages_that_cannot_be_converted() {
-        use super::{checkpoint, checkpoint_data};
-        use fvm_shared::address::Address;
-        use ipc_api::address::IPCAddress;
-        use ipc_api::cross::{IpcEnvelope, IpcMsgKind};
-        use ipc_api::subnet_id::SubnetID;
+    mod conversion {
+        pub(super) use super::super::{checkpoint, checkpoint_data};
+        pub(super) use fvm_shared::address::Address;
+        pub(super) use ipc_api::address::IPCAddress;
+        pub(super) use ipc_api::cross::{IpcEnvelope, IpcMsgKind};
+        pub(super) use ipc_api::subnet_id::SubnetID;
 
-        let child = SubnetID::new(4, vec![Address::new_delegated(10, &[0u8; 20]).unwrap()]);
-        let evm = Address::new_delegated(10, &[7u8; 20]).unwrap();
-        let envelope = |subnet: &SubnetID, to: &Address, nonce| {
-            checkpoint::IpcEnvelope::try_from(IpcEnvelope {
+        pub(super) fn child() -> SubnetID {
+            SubnetID::new(4, vec![Address::new_delegated(10, &[0u8; 20]).unwrap()])
+        }
+
+        pub(super) fn evm() -> Address {
+            Address::new_delegated(10, &[7u8; 20]).unwrap()
+        }
+
+        pub(super) fn transfer(subnet: &SubnetID, to: &Address, nonce: u64) -> IpcEnvelope {
+            IpcEnvelope {
                 kind: IpcMsgKind::Transfer,
                 to: IPCAddress::new(subnet, to).unwrap(),
                 value: ipc_api::token_amount_from_satoshi(1000u64),
-                from: IPCAddress::new(&child, &evm).unwrap(),
+                from: IPCAddress::new(&child(), &evm()).unwrap(),
                 message: vec![],
                 nonce,
-            })
-            .unwrap()
-        };
-        let malformed = |mut msg: checkpoint::IpcEnvelope| {
-            msg.to.raw_address = checkpoint::FvmAddress {
-                addr_type: 4,
-                payload: vec![1, 2, 3].into(),
-            };
-            msg
-        };
+            }
+        }
+
+        pub(super) fn checkpoint_with(
+            msgs: Vec<checkpoint::IpcEnvelope>,
+        ) -> checkpoint::BottomUpCheckpoint {
+            checkpoint::BottomUpCheckpoint {
+                subnet_id: checkpoint::SubnetID::try_from(&child()).unwrap(),
+                block_height: 30.into(),
+                block_hash: [9; 32],
+                next_configuration_number: 7,
+                slash_pre_signature_count: 3,
+                msgs,
+                ..Default::default()
+            }
+        }
+
+        pub(super) fn assert_header_kept(data: &ipc_api::checkpoint::BottomUpCheckpoint) {
+            assert_eq!(data.block_height, 30);
+            assert_eq!(data.block_hash, vec![9; 32]);
+            assert_eq!(data.next_configuration_number, 7);
+            assert_eq!(data.slash_pre_signature_count, 3);
+        }
+    }
+
+    #[test]
+    fn checkpoint_data_leave_out_messages_that_cannot_be_converted() {
+        use conversion::*;
+
+        type Spoil = fn(&mut checkpoint::IpcEnvelope);
+        let cases: [(&str, Spoil); 4] = [
+            ("unknown kind", |m| m.kind = u8::MAX),
+            ("invalid sender address type", |m| {
+                m.from.raw_address.addr_type = u8::MAX
+            }),
+            ("invalid recipient address type", |m| {
+                m.to.raw_address.addr_type = u8::MAX
+            }),
+            ("malformed recipient address", |m| {
+                m.to.raw_address = checkpoint::FvmAddress {
+                    addr_type: 4,
+                    payload: vec![1, 2, 3].into(),
+                }
+            }),
+        ];
         let root = SubnetID::new_root(4);
         let btc = ipc_api::address::fvm_address_from_bitcoin_address("bcrt1qexample").unwrap();
+        let originals = [
+            transfer(&root, &btc, 0),
+            transfer(&root, &btc, 1),
+            transfer(&child(), &evm(), 2),
+            transfer(&child(), &evm(), 3),
+        ];
+        for (case, spoil) in cases {
+            let msgs = originals
+                .iter()
+                .map(|m| {
+                    let mut msg = checkpoint::IpcEnvelope::try_from(m.clone()).unwrap();
+                    if m.nonce % 2 == 1 {
+                        spoil(&mut msg);
+                    }
+                    msg
+                })
+                .collect();
+            let result = checkpoint_data(&checkpoint_with(msgs));
+            assert!(result.is_ok(), "{case}: {result:?}");
+            let data = result.unwrap();
+            let nonces: Vec<u64> = data.msgs.iter().map(|m| m.nonce).collect();
+            assert_eq!(nonces, vec![0, 2], "{case}");
+            for (msg, expected) in data.msgs.iter().zip([&originals[0], &originals[2]]) {
+                assert_eq!(msg.from, expected.from, "{case}");
+                assert_eq!(msg.to, expected.to, "{case}");
+                assert_eq!(msg.value, expected.value, "{case}");
+                assert_eq!(msg.message, expected.message, "{case}");
+            }
+            assert_header_kept(&data);
+        }
+    }
 
-        let cp = checkpoint::BottomUpCheckpoint {
-            subnet_id: checkpoint::SubnetID::try_from(&child).unwrap(),
-            block_height: 30.into(),
-            msgs: vec![
-                envelope(&root, &btc, 0),
-                malformed(envelope(&root, &btc, 1)),
-                envelope(&child, &evm, 2),
-                malformed(envelope(&child, &evm, 3)),
-            ],
-            ..Default::default()
-        };
+    #[test]
+    fn checkpoint_data_keep_the_header_of_a_checkpoint_whose_messages_all_cannot_be_converted() {
+        use conversion::*;
 
-        let data = checkpoint_data(&cp).unwrap();
-        let nonces: Vec<u64> = data.msgs.iter().map(|m| m.nonce).collect();
-        assert_eq!(nonces, vec![0, 2]);
-        assert_eq!(data.block_height, 30);
+        let mut bad = checkpoint::IpcEnvelope::try_from(transfer(&child(), &evm(), 0)).unwrap();
+        bad.kind = u8::MAX;
+        let data = checkpoint_data(&checkpoint_with(vec![bad])).unwrap();
+        assert!(data.msgs.is_empty());
+        assert_header_kept(&data);
     }
 
     fn checkpoint_at(height: u64) -> getter::BottomUpCheckpoint {
