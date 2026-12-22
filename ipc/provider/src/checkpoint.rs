@@ -378,40 +378,54 @@ mod tests {
         (result, text)
     }
 
-    /// A checkpoint that the Bitcoin L1 node holds with a new batch-transfer transaction, and both
-    /// held: info. An input of the checkpoint spent by another transaction: error naming it.
+    /// A checkpoint that the provider submitted or found held, with or without its batch-transfer
+    /// transaction: success at the provider's Bitcoin height, logged at info. An error answer of
+    /// the provider: failure, logged at error with the provider's message.
     #[tokio::test]
-    async fn the_relayer_logs_info_for_a_submitted_checkpoint_and_error_for_a_spent_input() {
-        for held in [json!(["c1"]), json!(["c1", "b1"])] {
+    async fn the_relayer_logs_a_submitted_or_held_checkpoint_at_info_and_an_error_answer_at_error()
+    {
+        for held in [json!([]), json!(["c1"]), json!(["b1"]), json!(["c1", "b1"])] {
             let answer = json!({"jsonrpc": "2.0", "id": 1, "result": {
                 "txid": "c1", "batch_transfer_txid": "b1", "already_held": held
             }});
             let (result, logs) = submit(answer).await;
             result.unwrap();
-            assert!(!logs.contains("ERROR"), "{logs}");
-            for message in [
-                "already held by the Bitcoin L1 node",
+            assert!(!logs.contains("ERROR"), "{held}: {logs}");
+            let mut messages = vec![
                 "checkpoint submitted on btc",
-            ] {
-                assert!(
-                    logs.lines()
-                        .any(|l| l.contains(" INFO ") && l.contains(message)),
-                    "{logs}"
-                );
+                "submitted bottom up checkpoint(30) in parent at height 7",
+            ];
+            if held != json!([]) {
+                messages.push("already held by the Bitcoin L1 node");
+            }
+            for message in messages {
+                let lines: Vec<&str> = logs.lines().filter(|l| l.contains(message)).collect();
+                assert!(!lines.is_empty(), "{held}: {logs}");
+                assert!(lines.iter().all(|l| l.contains(" INFO ")), "{held}: {logs}");
             }
         }
 
-        let answer = json!({"jsonrpc": "2.0", "id": 1, "error": {
-            "code": -32603,
-            "message": "Error sending transaction c1 to Bitcoin network: input spent: a1:0 by transaction d1"
-        }});
-        let (result, logs) = submit(answer).await;
-        assert!(result.is_err());
-        assert!(
-            logs.lines()
-                .any(|l| l.contains("ERROR") && l.contains("by transaction d1")),
-            "{logs}"
-        );
-        assert!(!logs.contains("checkpoint submitted"), "{logs}");
+        for message in [
+            "Bitcoin RPC failure: connection refused".to_owned(),
+            "transaction rejected by mempool: mandatory-script-verify-flag-failed".to_owned(),
+            format!("input spent: {}", "33".repeat(32)),
+            format!("input spent: {}:0", "44".repeat(32)),
+            "Error sending transaction c1 to Bitcoin network: input spent: a1:0 by transaction d1"
+                .to_owned(),
+        ] {
+            let answer = json!({"jsonrpc": "2.0", "id": 1, "error": {
+                "code": -32603,
+                "message": message
+            }});
+            let (result, logs) = submit(answer).await;
+            assert!(result.is_err(), "{message}");
+            let lines: Vec<&str> = logs.lines().filter(|l| l.contains(&message)).collect();
+            assert!(!lines.is_empty(), "{message}: {logs}");
+            assert!(
+                lines.iter().all(|l| l.contains("ERROR")),
+                "{message}: {logs}"
+            );
+            assert!(!logs.contains("checkpoint submitted"), "{message}: {logs}");
+        }
     }
 }
