@@ -27,9 +27,12 @@ impl Recordable for CheckpointSubmitted {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ipc_observability::emit;
+
+    /// Held by each test that sets or reads `BOTTOMUP_CHECKPOINT_FINALIZED_HEIGHT`.
+    pub(crate) static METRIC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[test]
     fn test_metrics() {
@@ -39,6 +42,7 @@ mod tests {
 
     #[test]
     fn test_emit() {
+        let _metric = METRIC.blocking_lock();
         let hash = vec![0x01, 0x02, 0x03];
 
         emit(CheckpointSubmitted {

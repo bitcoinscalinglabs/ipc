@@ -2748,7 +2748,7 @@ pub(crate) mod tests {
 
     /// The requests a provider mock received, but `getconfirmedcount`, each with the time it
     /// arrived.
-    type Requests = std::sync::Arc<std::sync::Mutex<Vec<(std::time::Instant, Value)>>>;
+    pub(crate) type Requests = std::sync::Arc<std::sync::Mutex<Vec<(std::time::Instant, Value)>>>;
 
     /// A manager whose provider answers `getconfirmedcount` with 7, and every other method with
     /// the error of a monitor that has not processed the Bitcoin height for its first `behind`
@@ -2763,6 +2763,16 @@ pub(crate) mod tests {
         answer: Value,
         delay: std::time::Duration,
     ) -> (BtcSubnetManager, Requests) {
+        answering_provider_mock(behind, move |_| answer.clone(), delay)
+    }
+
+    /// `provider_mock` whose provider answers each request with `answer` of the request, after
+    /// `delay`.
+    pub(crate) fn answering_provider_mock(
+        behind: usize,
+        answer: impl Fn(&Value) -> Value + Clone + Send + Sync + 'static,
+        delay: std::time::Duration,
+    ) -> (BtcSubnetManager, Requests) {
         let requests = Requests::default();
         let recorded = requests.clone();
         let handler = move |axum::Json(request): axum::Json<Value>| {
@@ -2770,24 +2780,24 @@ pub(crate) mod tests {
                 None
             } else {
                 let mut recorded = recorded.lock().unwrap();
-                recorded.push((std::time::Instant::now(), request));
+                recorded.push((std::time::Instant::now(), request.clone()));
                 Some(recorded.len() - 1)
             };
-            let answer = answer.clone();
+            let reply = match call {
+                None => json!({"jsonrpc": "2.0", "id": 1, "result": 7}),
+                Some(call) if call < behind => json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "error": {
+                        "code": -32004,
+                        "message": "the monitor has not processed Bitcoin height 100 yet: last processed 99"
+                    }
+                }),
+                Some(_) => answer(&request),
+            };
             async move {
                 tokio::time::sleep(delay).await;
-                axum::Json(match call {
-                    None => json!({"jsonrpc": "2.0", "id": 1, "result": 7}),
-                    Some(call) if call < behind => json!({
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "error": {
-                            "code": -32004,
-                            "message": "the monitor has not processed Bitcoin height 100 yet: last processed 99"
-                        }
-                    }),
-                    Some(_) => answer,
-                })
+                axum::Json(reply)
             }
         };
         let app = axum::Router::new().route("/", axum::routing::post(handler));

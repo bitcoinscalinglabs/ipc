@@ -331,20 +331,38 @@ impl std::fmt::Display for SignaturesMissing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manager::btc::tests::{checkpoint_at_30, provider_mock};
+    use crate::config::subnet::{BTCSubnet, EVMSubnet};
+    use crate::manager::btc::tests::{
+        answering_provider_mock, checkpoint_at_30, provider_mock, Requests,
+    };
+    use crate::observe::tests::METRIC;
+    use crate::observe::BOTTOMUP_CHECKPOINT_FINALIZED_HEIGHT;
     use fvm_shared::econ::TokenAmount;
     use ipc_api::checkpoint::{
-        BitcoinCheckpointSignatureQuorum, BitcoinSignature, BitcoinTx, UnsignedPsbt,
+        consensus::{AggregatedStats, CompressedSummary},
+        BitcoinCheckpointSignatureQuorum, BitcoinTx, BottomUpCheckpoint, CompressedActivityRollup,
+        Signature, UnsignedPsbt,
     };
-    use serde_json::json;
+    use ipc_api::subnet_id::SubnetID;
+    use serde_json::{json, Value};
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
 
-    /// The text logged at level info and above.
-    #[derive(Clone, Default)]
-    struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+    thread_local! {
+        static LOGS: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    }
 
-    impl std::io::Write for Logs {
+    /// Appends to the log text of this thread while `logged` captures it.
+    struct ThreadLogs;
+
+    impl std::io::Write for ThreadLogs {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
+            LOGS.with(|logs| {
+                if let Some(logs) = logs.borrow_mut().as_mut() {
+                    logs.extend_from_slice(buf);
+                }
+            });
             Ok(buf.len())
         }
 
@@ -353,29 +371,39 @@ mod tests {
         }
     }
 
-    /// The checkpoint at subnet height 30, with the Bitcoin signatures `signatures`, submitted to
-    /// a provider that gives `answer`: the result, the log text and the number of provider calls.
-    async fn submit(
-        answer: serde_json::Value,
-        signatures: Vec<BitcoinSignature>,
-    ) -> (Result<()>, String, usize) {
-        let logs = Logs::default();
-        let writer = logs.clone();
-        let guard = tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::INFO)
-                .with_ansi(false)
-                .with_writer(move || writer.clone())
-                .finish(),
-        );
-        let (manager, requests) = provider_mock(0, answer);
+    /// The output of `future` and the text it logged at level info and above. One subscriber
+    /// serves every test: a subscriber set for one thread misses a log line that another thread
+    /// reached first.
+    async fn logged<T>(future: impl std::future::Future<Output = T>) -> (T, String) {
+        static SUBSCRIBER: std::sync::Once = std::sync::Once::new();
+        SUBSCRIBER.call_once(|| {
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::INFO)
+                    .with_ansi(false)
+                    .with_writer(|| ThreadLogs)
+                    .finish(),
+            )
+            .unwrap()
+        });
+        LOGS.with(|logs| *logs.borrow_mut() = Some(Vec::new()));
+        let output = future.await;
+        let text = LOGS.with(|logs| logs.borrow_mut().take().unwrap());
+        (output, String::from_utf8(text).unwrap())
+    }
+
+    /// The checkpoint at subnet height 30, with Bitcoin signatures, submitted to a provider that
+    /// gives `answer`: the result and the log text.
+    async fn submit(answer: Value) -> (Result<()>, String) {
+        let _metric = METRIC.lock().await;
+        let (manager, _) = provider_mock(0, answer);
         let bundle = BottomUpCheckpointBundle {
             checkpoint: checkpoint_at_30(0),
             signatures: vec![],
             signatories: vec![],
             bitcoin_signatures: Some(BitcoinCheckpointSignatureQuorum {
                 unsigned_psbt: UnsignedPsbt(String::new()),
-                signatures,
+                signatures: vec![vec![1; 64]],
                 transfer_tx: BitcoinTx(String::new()),
             }),
         };
@@ -385,17 +413,13 @@ mod tests {
             obj_hash: vec![],
             quorum_weight: TokenAmount::from_atto(0),
         };
-        let result = BottomUpCheckpointManager::submit_checkpoint(
+        logged(BottomUpCheckpointManager::submit_checkpoint(
             Arc::new(Box::new(manager)),
             None,
             bundle,
             event,
-        )
-        .await;
-        drop(guard);
-        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-        let calls = requests.lock().unwrap().len();
-        (result, text, calls)
+        ))
+        .await
     }
 
     /// A checkpoint that the provider submitted or found held, with or without its batch-transfer
@@ -408,7 +432,7 @@ mod tests {
             let answer = json!({"jsonrpc": "2.0", "id": 1, "result": {
                 "txid": "c1", "batch_transfer_txid": "b1", "already_held": held
             }});
-            let (result, logs, _) = submit(answer, vec![vec![1; 64]]).await;
+            let (result, logs) = submit(answer).await;
             result.unwrap();
             assert!(!logs.contains("ERROR"), "{held}: {logs}");
             let mut messages = vec![
@@ -437,7 +461,7 @@ mod tests {
                 "code": -32603,
                 "message": message
             }});
-            let (result, logs, _) = submit(answer, vec![vec![1; 64]]).await;
+            let (result, logs) = submit(answer).await;
             assert!(result.is_err(), "{message}");
             let lines: Vec<&str> = logs.lines().filter(|l| l.contains(&message)).collect();
             assert!(!lines.is_empty(), "{message}: {logs}");
@@ -449,47 +473,368 @@ mod tests {
         }
     }
 
-    /// A checkpoint whose checkpoint signatures reached the quorum: while the subnet holds no
-    /// Bitcoin signatures the relayer does not call the provider, and while they are below the
-    /// threshold of an input the provider answers a wait. Both are logged at info, not as an
-    /// error, and nothing is submitted. Once they reach the threshold, the next pass submits it.
+    const PERIOD: ChainEpoch = 10;
+
+    /// The Bitcoin signatures that the subnet holds for a checkpoint.
+    #[derive(Clone, Copy, Debug)]
+    enum Signatures {
+        None,
+        OneInputBelowThreshold,
+        EveryInputAtThreshold,
+    }
+
+    impl Signatures {
+        /// The Bitcoin signatures of the checkpoint at `height`, whose PSBT is that height.
+        fn quorum(self, height: ChainEpoch) -> BitcoinCheckpointSignatureQuorum {
+            let rows = match self {
+                Self::None => vec![],
+                Self::OneInputBelowThreshold => vec![vec![1; 128], vec![2; 128]],
+                Self::EveryInputAtThreshold => vec![vec![1; 128], vec![2; 128], vec![3; 128]],
+            };
+            BitcoinCheckpointSignatureQuorum {
+                unsigned_psbt: UnsignedPsbt(height.to_string()),
+                signatures: rows,
+                transfer_tx: BitcoinTx(String::new()),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct State {
+        /// The checkpoints of the subnet, by subnet height
+        checkpoints: BTreeMap<ChainEpoch, Signatures>,
+        /// The subnet heights of the checkpoint bundles read
+        bundle_reads: Vec<ChainEpoch>,
+        /// The subnet heights of the checkpoints that the provider submitted
+        submissions: Vec<ChainEpoch>,
+    }
+
+    /// A child subnet with the checkpoints of a `State`.
+    struct SubnetMock(Arc<Mutex<State>>);
+
+    #[async_trait::async_trait]
+    impl BottomUpCheckpointRelayer for SubnetMock {
+        async fn submit_checkpoint(
+            &self,
+            _: &Option<Address>,
+            _: BottomUpCheckpoint,
+            _: Vec<Signature>,
+            _: Vec<Address>,
+            _: Option<BitcoinCheckpointSignatureQuorum>,
+        ) -> Result<ChainEpoch> {
+            panic!("the subnet cannot submit to Bitcoin L1")
+        }
+
+        async fn last_bottom_up_checkpoint_height(&self, _: &SubnetID) -> Result<ChainEpoch> {
+            Ok(0)
+        }
+
+        async fn checkpoint_period(&self, _: &SubnetID) -> Result<ChainEpoch> {
+            Ok(PERIOD)
+        }
+
+        async fn checkpoint_bundle_at(
+            &self,
+            height: ChainEpoch,
+        ) -> Result<Option<BottomUpCheckpointBundle>> {
+            let mut state = self.0.lock().unwrap();
+            state.bundle_reads.push(height);
+            Ok(state
+                .checkpoints
+                .get(&height)
+                .map(|signatures| bundle(height, *signatures)))
+        }
+
+        async fn quorum_reached_events(
+            &self,
+            height: ChainEpoch,
+        ) -> Result<Vec<QuorumReachedEvent>> {
+            Ok(
+                if self.0.lock().unwrap().checkpoints.contains_key(&height) {
+                    vec![QuorumReachedEvent {
+                        obj_kind: 0,
+                        height,
+                        obj_hash: vec![height as u8; 32],
+                        quorum_weight: TokenAmount::from_atto(1),
+                    }]
+                } else {
+                    vec![]
+                },
+            )
+        }
+
+        async fn current_epoch(&self) -> Result<ChainEpoch> {
+            Ok(*self
+                .0
+                .lock()
+                .unwrap()
+                .checkpoints
+                .keys()
+                .next_back()
+                .unwrap())
+        }
+    }
+
+    fn subnet_id() -> SubnetID {
+        let mut id = SubnetID::new(4, vec![Address::new_id(123)]);
+        id.root_network_type = NetworkType::Btc;
+        id
+    }
+
+    fn bundle(height: ChainEpoch, signatures: Signatures) -> BottomUpCheckpointBundle {
+        BottomUpCheckpointBundle {
+            checkpoint: BottomUpCheckpoint {
+                subnet_id: subnet_id(),
+                block_height: height,
+                block_hash: vec![height as u8; 32],
+                next_configuration_number: 0,
+                slash_pre_signature_count: 0,
+                msgs: vec![],
+                activity_rollup: CompressedActivityRollup {
+                    consensus: CompressedSummary {
+                        stats: AggregatedStats {
+                            total_active_validators: 0,
+                            total_num_blocks_committed: 0,
+                        },
+                        data_root_commitment: vec![0; 32],
+                    },
+                },
+            },
+            signatures: vec![vec![42; 65]],
+            signatories: vec![Address::new_id(101)],
+            bitcoin_signatures: Some(signatures.quorum(height)),
+        }
+    }
+
+    /// The provider's answer: it submits a checkpoint whose signatures reach every threshold and
+    /// answers a wait for signatures otherwise.
+    fn provider_answer(state: &Mutex<State>, request: &Value) -> Value {
+        let mut state = state.lock().unwrap();
+        match request["method"].as_str().unwrap() {
+            "getsubnetcheckpoint" => json!({"jsonrpc": "2.0", "id": 1, "result":
+                state.submissions.iter().max().map(|h| json!({"checkpoint_height": h}))
+            }),
+            "finalizecheckpointpsbt" => {
+                let height: ChainEpoch = request["params"]["unsigned_psbt_base64"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                match state.checkpoints[&height] {
+                    Signatures::EveryInputAtThreshold => {
+                        state.submissions.push(height);
+                        json!({"jsonrpc": "2.0", "id": 1, "result": {
+                            "txid": "c1", "batch_transfer_txid": "b1", "already_held": []
+                        }})
+                    }
+                    _ => json!({"jsonrpc": "2.0", "id": 1, "error": {
+                        "code": -32005,
+                        "message": "signatures missing: input 1 power 2 of 3"
+                    }}),
+                }
+            }
+            method => panic!("unexpected provider method {method}"),
+        }
+    }
+
+    /// A relayer between a `SubnetMock` and a provider that answers with `provider_answer`.
+    struct Relayer {
+        manager: BottomUpCheckpointManager,
+        state: Arc<Mutex<State>>,
+        requests: Requests,
+        _directory: tempfile::TempDir,
+    }
+
+    /// What one pass of the relayer left.
+    struct Pass {
+        submissions: Vec<ChainEpoch>,
+        logs: String,
+        metric: i64,
+        /// The `finalizecheckpointpsbt` calls so far
+        attempts: usize,
+    }
+
+    impl Pass {
+        fn submitted_events(&self) -> usize {
+            let name = <CheckpointSubmitted as ipc_observability::Traceable>::name();
+            self.logs.lines().filter(|l| l.contains(name)).count()
+        }
+    }
+
+    impl Relayer {
+        fn new() -> Self {
+            let state = Arc::new(Mutex::new(State::default()));
+            state
+                .lock()
+                .unwrap()
+                .checkpoints
+                .insert(PERIOD, Signatures::None);
+            let answered = state.clone();
+            let (provider, requests) = answering_provider_mock(
+                0,
+                move |request| provider_answer(&answered, request),
+                Duration::ZERO,
+            );
+            let directory = tempfile::tempdir().unwrap();
+            let mut root = SubnetID::new_root(4);
+            root.root_network_type = NetworkType::Btc;
+            let manager = BottomUpCheckpointManager {
+                metadata: CheckpointConfig {
+                    parent: Subnet {
+                        id: root,
+                        config: SubnetConfig::Btc(BTCSubnet {
+                            provider_http: "http://127.0.0.1:1".parse().unwrap(),
+                            provider_timeout: None,
+                            auth_token: None,
+                        }),
+                    },
+                    child: Subnet {
+                        id: subnet_id(),
+                        config: SubnetConfig::Fevm(EVMSubnet {
+                            provider_http: "http://127.0.0.1:1".parse().unwrap(),
+                            provider_timeout: None,
+                            auth_token: None,
+                            registry_addr: Address::new_id(100),
+                            gateway_addr: Address::new_id(101),
+                        }),
+                    },
+                    period: PERIOD,
+                },
+                parent_handler: Arc::new(Box::new(provider)),
+                child_handler: Arc::new(Box::new(SubnetMock(state.clone()))),
+                finalization_blocks: 0,
+                submission_semaphore: Arc::new(Semaphore::new(1)),
+                keystore: Arc::new(RwLock::new(
+                    PersistentKeyStore::new(directory.path().join("keys.json")).unwrap(),
+                )),
+            };
+            Self {
+                manager,
+                state,
+                requests,
+                _directory: directory,
+            }
+        }
+
+        /// The `finalizecheckpointpsbt` parameters, in order.
+        fn attempts(&self) -> Vec<Value> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, r)| r["method"] == "finalizecheckpointpsbt")
+                .map(|(_, r)| r["params"].clone())
+                .collect()
+        }
+
+        /// A pass of the relayer while the subnet holds `signatures` for its checkpoint at
+        /// `PERIOD`.
+        async fn pass(&self, signatures: Signatures) -> Pass {
+            self.state
+                .lock()
+                .unwrap()
+                .checkpoints
+                .insert(PERIOD, signatures);
+            let (result, logs) =
+                logged(self.manager.submit_next_epoch(Some(Address::new_id(101)))).await;
+            result.unwrap();
+            Pass {
+                submissions: self.state.lock().unwrap().submissions.clone(),
+                logs,
+                metric: BOTTOMUP_CHECKPOINT_FINALIZED_HEIGHT.get(),
+                attempts: self.attempts().len(),
+            }
+        }
+    }
+
+    /// Consecutive passes of one relayer while the subnet holds no Bitcoin signatures for a
+    /// checkpoint, then signatures below the threshold of an input, then at every threshold. A
+    /// waiting pass calls the provider only with signatures, logs the wait at info and no error,
+    /// and submits nothing: no `CheckpointSubmitted`, the metric unchanged. The third pass reads
+    /// the checkpoint again and submits it.
     #[tokio::test]
-    async fn the_relayer_waits_at_info_for_bitcoin_signatures_below_the_threshold() {
-        let submitted = json!({"jsonrpc": "2.0", "id": 1, "result": {
-            "txid": "c1", "batch_transfer_txid": "b1", "already_held": []
-        }});
-        let (result, logs, calls) = submit(submitted.clone(), vec![]).await;
-        result.unwrap();
-        assert_eq!(calls, 0);
-        assert!(!logs.contains("ERROR"), "{logs}");
-        assert!(!logs.contains("submitted"), "{logs}");
-        assert!(
-            logs.lines()
-                .any(|l| l.contains(" INFO ") && l.contains("waiting for signatures")),
-            "{logs}"
-        );
+    async fn the_relayer_waits_at_info_for_bitcoin_signatures_and_submits_at_a_later_pass() {
+        let _metric = METRIC.lock().await;
+        BOTTOMUP_CHECKPOINT_FINALIZED_HEIGHT.set(0);
+        let relayer = Relayer::new();
 
-        let wait = json!({"jsonrpc": "2.0", "id": 1, "error": {
-            "code": -32005,
-            "message": "signatures missing: input 1 power 2 of 3"
-        }});
-        let (result, logs, calls) = submit(wait, vec![vec![1; 64]]).await;
-        result.unwrap();
-        assert_eq!(calls, 1);
-        assert!(!logs.contains("ERROR"), "{logs}");
-        assert!(!logs.contains("submitted"), "{logs}");
+        let passes = [
+            relayer.pass(Signatures::None).await,
+            relayer.pass(Signatures::OneInputBelowThreshold).await,
+            relayer.pass(Signatures::EveryInputAtThreshold).await,
+        ];
+
+        for (attempts, pass) in passes[..2].iter().enumerate() {
+            let logs = &pass.logs;
+            assert_eq!(pass.attempts, attempts, "{logs}");
+            assert!(pass.submissions.is_empty(), "{logs}");
+            assert!(!logs.contains("ERROR"), "{logs}");
+            assert!(!logs.contains("submitted"), "{logs}");
+            assert!(
+                logs.lines()
+                    .any(|l| l.contains(" INFO ") && l.contains("waiting for signatures")),
+                "{logs}"
+            );
+            assert_eq!(pass.submitted_events(), 0, "{logs}");
+            assert_eq!(pass.metric, 0);
+        }
         assert!(
-            logs.lines()
+            passes[1]
+                .logs
+                .lines()
                 .any(|l| l.contains(" INFO ") && l.contains("input 1 power 2 of 3")),
-            "{logs}"
+            "{}",
+            passes[1].logs
         );
 
-        let (result, logs, calls) = submit(submitted, vec![vec![1; 64]]).await;
-        result.unwrap();
-        assert_eq!(calls, 1);
+        let submitted = &passes[2];
+        assert_eq!(submitted.attempts, 2);
+        assert_eq!(submitted.submissions, vec![PERIOD]);
+        assert_eq!(submitted.submitted_events(), 1, "{}", submitted.logs);
+        assert_ne!(submitted.metric, 0);
         assert!(
-            logs.contains("submitted bottom up checkpoint(30) in parent at height 7"),
-            "{logs}"
+            submitted
+                .logs
+                .contains("submitted bottom up checkpoint(10) in parent at height 7"),
+            "{}",
+            submitted.logs
         );
+        let reads = relayer.state.lock().unwrap().bundle_reads.clone();
+        assert_eq!(reads.iter().filter(|h| **h == PERIOD).count(), 3);
+        let quorum = Signatures::EveryInputAtThreshold.quorum(PERIOD);
+        let signatures: Vec<Vec<String>> = quorum
+            .signatures
+            .iter()
+            .map(|row| row.chunks(64).map(hex::encode).collect())
+            .collect();
+        let last = relayer.attempts().pop().unwrap();
+        assert_eq!(last["unsigned_psbt_base64"], json!(quorum.unsigned_psbt.0));
+        assert_eq!(last["signatures"], json!(signatures));
+        assert_eq!(last["batch_transfer_tx_hex"], json!(quorum.transfer_tx.0));
+    }
+
+    /// A checkpoint that waits for Bitcoin signatures does not hold back a later checkpoint.
+    #[tokio::test]
+    async fn the_relayer_attempts_a_later_checkpoint_after_one_that_waits_for_bitcoin_signatures() {
+        let _metric = METRIC.lock().await;
+        let relayer = Relayer::new();
+        relayer
+            .state
+            .lock()
+            .unwrap()
+            .checkpoints
+            .insert(2 * PERIOD, Signatures::EveryInputAtThreshold);
+
+        let pass = relayer.pass(Signatures::OneInputBelowThreshold).await;
+
+        let heights: Vec<ChainEpoch> = relayer
+            .attempts()
+            .iter()
+            .map(|a| a["unsigned_psbt_base64"].as_str().unwrap().parse().unwrap())
+            .collect();
+        let first = heights.iter().position(|h| *h == PERIOD).unwrap();
+        let later = heights.iter().position(|h| *h == 2 * PERIOD).unwrap();
+        assert!(later > first, "{heights:?}");
+        assert_eq!(pass.submissions, vec![2 * PERIOD]);
     }
 }
