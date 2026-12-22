@@ -162,6 +162,17 @@ impl BottomUpCheckpointManager {
 
     /// Checks if the relayer has already submitted at the next submission epoch, if not it submits it.
     async fn submit_next_epoch(&self, submitter: Option<Address>) -> Result<()> {
+        // The recorded checkpoints whose batch-transfer transaction is not recorded, then the
+        // checkpoints above the last recorded one. Read before the last recorded height, so that a
+        // checkpoint recorded between the two queries is in neither list, never in both.
+        let mut heights = self
+            .parent_handler
+            .checkpoints_missing_batch_transfer(&self.metadata.child.id)
+            .await
+            .map_err(|e| {
+                anyhow!("cannot obtain the checkpoints missing their batch-transfer transaction due to: {e:}")
+            })?;
+
         let last_checkpoint_epoch = self
             .parent_handler
             .last_bottom_up_checkpoint_height(&self.metadata.child.id)
@@ -170,16 +181,6 @@ impl BottomUpCheckpointManager {
                 anyhow!("cannot obtain the last bottom up checkpoint height due to: {e:}")
             })?;
         tracing::info!("last submission height: {last_checkpoint_epoch}");
-
-        // The recorded checkpoints whose batch-transfer transaction is not recorded, then the
-        // checkpoints above the last recorded one
-        let mut heights = self
-            .parent_handler
-            .checkpoints_missing_batch_transfer(&self.metadata.child.id)
-            .await
-            .map_err(|e| {
-                anyhow!("cannot obtain the checkpoints missing their batch-transfer transaction due to: {e:}")
-            })?;
 
         // Zero before the first EOTS quorum: the genesis block, nothing to submit yet.
         let current_height = self.child_handler.finalized_epoch().await?;
@@ -505,6 +506,9 @@ mod tests {
         /// The subnet heights of the recorded checkpoints whose batch-transfer transaction the
         /// monitor has not recorded
         missing_batch_transfer: Vec<ChainEpoch>,
+        /// A checkpoint that the monitor records, without its batch-transfer transaction, right
+        /// after it answers its next query
+        recorded_after_query: Option<ChainEpoch>,
     }
 
     /// A child subnet with the checkpoints of a `State`.
@@ -609,6 +613,19 @@ mod tests {
     /// submitted or recorded, and its batch-transfer transaction once submitted or recorded.
     fn provider_answer(state: &Mutex<State>, request: &Value) -> Value {
         let mut state = state.lock().unwrap();
+        let method = request["method"].as_str().unwrap();
+        if method != "finalizecheckpointpsbt" {
+            if let Some(height) = state.recorded_after_query.take() {
+                let answer = provider_answer_now(&mut state, request);
+                state.recorded.push(height);
+                state.missing_batch_transfer.push(height);
+                return answer;
+            }
+        }
+        provider_answer_now(&mut state, request)
+    }
+
+    fn provider_answer_now(state: &mut State, request: &Value) -> Value {
         match request["method"].as_str().unwrap() {
             "getsubnetcheckpoint" => json!({"jsonrpc": "2.0", "id": 1, "result":
                 state.recorded.iter().max().map(|h| json!({"checkpoint_height": h}))
@@ -916,6 +933,27 @@ mod tests {
                 && l.contains("already held by the Bitcoin L1 node: [\"c1\",\"b1\"]")),
             "{}",
             second.logs
+        );
+    }
+
+    /// The monitor records a checkpoint between the relayer's two queries of a pass: the
+    /// checkpoint is submitted at most once per pass, and its batch-transfer transaction at the
+    /// next pass.
+    #[tokio::test]
+    async fn the_relayer_submits_a_checkpoint_recorded_between_its_queries_at_most_once_per_pass() {
+        let _metric = METRIC.lock().await;
+        let relayer = Relayer::new();
+        relayer.state.lock().unwrap().recorded_after_query = Some(PERIOD);
+
+        let first = relayer.pass(Signatures::EveryInputAtThreshold).await;
+        let second = relayer.pass(Signatures::EveryInputAtThreshold).await;
+
+        assert!(first.attempts <= 1, "{:?}", relayer.attempted_heights());
+        assert_eq!(
+            second.attempts - first.attempts,
+            1,
+            "{:?}",
+            relayer.attempted_heights()
         );
     }
 }
