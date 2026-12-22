@@ -1510,6 +1510,7 @@ impl BottomUpCheckpointRelayer for EthSubnetManager {
 
         let (checkpoint, _, signatories, signatures) = contract
             .get_checkpoint_signature_bundle(U256::from(height))
+            .block(ethers::types::BlockNumber::Finalized)
             .call()
             .await?;
 
@@ -1551,6 +1552,7 @@ impl BottomUpCheckpointRelayer for EthSubnetManager {
 
             let (psbt, batch_transfer_tx, bitcoin_signatories, bitcoin_signatures) = contract
                 .get_bitcoin_checkpoint_signatures(U256::from(height))
+                .block(ethers::types::BlockNumber::Finalized)
                 .call()
                 .await?;
 
@@ -1991,6 +1993,52 @@ mod tests {
     use ipc_api::merkle::MerkleGen;
     use ipc_api::subnet_id::SubnetID;
     use std::str::FromStr;
+
+    #[tokio::test]
+    async fn checkpoint_bundle_at_reads_the_finalized_subnet_block() {
+        use crate::manager::subnet::BottomUpCheckpointRelayer;
+        use ethers::abi::AbiEncode;
+        use ipc_actors_abis::gateway_getter_facet::GetCheckpointSignatureBundleReturn;
+        use serde_json::{json, Value};
+        use std::sync::{Arc, Mutex};
+
+        // Answers every call with an empty checkpoint bundle and records the requests
+        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let recorded = requests.clone();
+        let handler = move |axum::Json(request): axum::Json<Value>| {
+            recorded.lock().unwrap().push(request.clone());
+            let bundle =
+                ethers::types::Bytes::from(GetCheckpointSignatureBundleReturn::default().encode());
+            async move { axum::Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": bundle})) }
+        };
+        let app = axum::Router::new().route("/", axum::routing::post(handler));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(
+            axum::Server::from_tcp(listener)
+                .unwrap()
+                .serve(app.into_make_service()),
+        );
+        let manager = super::EthSubnetManager::new(
+            ethers::types::Address::random(),
+            ethers::types::Address::random(),
+            0,
+            ethers::providers::Provider::try_from(url).unwrap(),
+            None,
+        );
+
+        assert!(manager.checkpoint_bundle_at(10).await.unwrap().is_none());
+
+        let requests = requests.lock().unwrap();
+        let calls: Vec<&Value> = requests
+            .iter()
+            .filter(|r| r["method"] == "eth_call")
+            .collect();
+        assert!(!calls.is_empty());
+        for call in calls {
+            assert_eq!(call["params"][1], "finalized");
+        }
+    }
 
     #[test]
     fn test_agent_subnet_to_evm_address() {
