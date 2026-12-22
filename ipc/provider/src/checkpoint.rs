@@ -509,6 +509,9 @@ mod tests {
         /// A checkpoint that the monitor records, without its batch-transfer transaction, right
         /// after it answers its next query
         recorded_after_query: Option<ChainEpoch>,
+        /// Quorum events at a subnet height (key) for the checkpoint at an earlier subnet height
+        /// (value)
+        later_events: BTreeMap<ChainEpoch, ChainEpoch>,
     }
 
     /// A child subnet with the checkpoints of a `State`.
@@ -551,28 +554,28 @@ mod tests {
             &self,
             height: ChainEpoch,
         ) -> Result<Vec<QuorumReachedEvent>> {
-            Ok(
-                if self.0.lock().unwrap().checkpoints.contains_key(&height) {
-                    vec![QuorumReachedEvent {
-                        obj_kind: 0,
-                        height,
-                        obj_hash: vec![height as u8; 32],
-                        quorum_weight: TokenAmount::from_atto(1),
-                    }]
-                } else {
-                    vec![]
-                },
-            )
+            let state = self.0.lock().unwrap();
+            let own = state.checkpoints.contains_key(&height).then_some(height);
+            let later = state.later_events.get(&height).copied();
+            Ok(own
+                .into_iter()
+                .chain(later)
+                .map(|height| QuorumReachedEvent {
+                    obj_kind: 0,
+                    height,
+                    obj_hash: vec![height as u8; 32],
+                    quorum_weight: TokenAmount::from_atto(1),
+                })
+                .collect())
         }
 
         async fn current_epoch(&self) -> Result<ChainEpoch> {
-            Ok(*self
-                .0
-                .lock()
-                .unwrap()
+            let state = self.0.lock().unwrap();
+            Ok(*state
                 .checkpoints
                 .keys()
-                .next_back()
+                .chain(state.later_events.keys())
+                .max()
                 .unwrap())
         }
     }
@@ -681,6 +684,9 @@ mod tests {
         metric: i64,
         /// The `finalizecheckpointpsbt` calls so far
         attempts: usize,
+        /// The subnet heights of the `finalizecheckpointpsbt` calls of this pass, in ascending
+        /// order
+        heights: Vec<ChainEpoch>,
     }
 
     impl Pass {
@@ -772,14 +778,44 @@ mod tests {
                 .unwrap()
                 .checkpoints
                 .insert(PERIOD, signatures);
+            let before = self.attempts().len();
             let (result, logs) =
                 logged(self.manager.submit_next_epoch(Some(Address::new_id(101)))).await;
             result.unwrap();
+            let mut heights = self.attempted_heights().split_off(before);
+            heights.sort_unstable();
             Pass {
                 submissions: self.state.lock().unwrap().submissions.clone(),
                 logs,
                 metric: BOTTOMUP_CHECKPOINT_FINALIZED_HEIGHT.get(),
                 attempts: self.attempts().len(),
+                heights,
+            }
+        }
+
+        /// Each `finalizecheckpointpsbt` call carries the Bitcoin signatures and the
+        /// batch-transfer transaction of the subnet's checkpoint at its height.
+        fn assert_attempts_carry_the_subnet_checkpoints(&self) {
+            let attempts = self.attempts();
+            let state = self.state.lock().unwrap();
+            for attempt in attempts {
+                let height: ChainEpoch = attempt["unsigned_psbt_base64"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let quorum = state.checkpoints[&height].quorum(height);
+                let signatures: Vec<Vec<String>> = quorum
+                    .signatures
+                    .iter()
+                    .map(|row| row.chunks(64).map(hex::encode).collect())
+                    .collect();
+                assert_eq!(attempt["signatures"], json!(signatures), "{height}");
+                assert_eq!(
+                    attempt["batch_transfer_tx_hex"],
+                    json!(quorum.transfer_tx.0),
+                    "{height}"
+                );
             }
         }
     }
@@ -871,69 +907,127 @@ mod tests {
         assert_eq!(pass.submissions, vec![2 * PERIOD]);
     }
 
-    /// Recorded checkpoints up to `4 * PERIOD`: at `2 * PERIOD` without its batch-transfer
-    /// transaction, the others with it or without one. A pass sends again only the checkpoint at
-    /// `2 * PERIOD`, which the Bitcoin L1 node holds, for its batch-transfer transaction; once the
-    /// monitor records that transaction, a pass sends nothing.
+    /// A recorded checkpoint whose batch-transfer transaction the monitor has not recorded, the
+    /// last recorded checkpoint or below it, with recorded checkpoints up to the last: each pass
+    /// sends again only that checkpoint, which the Bitcoin L1 node holds, for its batch-transfer
+    /// transaction. Once the monitor records that transaction, no pass sends it.
     #[tokio::test]
-    async fn the_relayer_sends_again_only_a_missing_batch_transfer_transaction_below_the_last_recorded_checkpoint(
-    ) {
+    async fn the_relayer_sends_again_only_a_checkpoint_missing_its_batch_transfer_transaction() {
         let _metric = METRIC.lock().await;
-        let relayer = Relayer::new();
-        {
-            let mut state = relayer.state.lock().unwrap();
-            for height in [2 * PERIOD, 3 * PERIOD, 4 * PERIOD] {
-                state
-                    .checkpoints
-                    .insert(height, Signatures::EveryInputAtThreshold);
+        for last in [2 * PERIOD, 4 * PERIOD] {
+            let case = format!("last recorded checkpoint at {last}");
+            let relayer = Relayer::new();
+            {
+                let mut state = relayer.state.lock().unwrap();
+                for height in (2..=last / PERIOD).map(|n| n * PERIOD) {
+                    state
+                        .checkpoints
+                        .insert(height, Signatures::EveryInputAtThreshold);
+                }
+                state.recorded = (1..=last / PERIOD).map(|n| n * PERIOD).collect();
+                state.missing_batch_transfer = vec![2 * PERIOD];
             }
-            state.recorded = vec![PERIOD, 2 * PERIOD, 3 * PERIOD, 4 * PERIOD];
-            state.missing_batch_transfer = vec![2 * PERIOD];
+
+            let mut passes = vec![];
+            for _ in 0..3 {
+                passes.push(relayer.pass(Signatures::EveryInputAtThreshold).await);
+            }
+
+            for pass in &passes {
+                assert_eq!(pass.heights, vec![2 * PERIOD], "{case}: {}", pass.logs);
+            }
+            let first = &passes[0].logs;
+            assert!(!first.contains("ERROR"), "{case}: {first}");
+            assert!(
+                first.lines().any(|l| l.contains(" INFO ")
+                    && l.contains("already held by the Bitcoin L1 node: [\"c1\"]")),
+                "{case}: {first}"
+            );
+
+            relayer.state.lock().unwrap().missing_batch_transfer.clear();
+            for _ in 0..2 {
+                let pass = relayer.pass(Signatures::EveryInputAtThreshold).await;
+                assert!(pass.heights.is_empty(), "{case}: {:?}", pass.heights);
+            }
+            relayer.assert_attempts_carry_the_subnet_checkpoints();
         }
-
-        let pass = relayer.pass(Signatures::EveryInputAtThreshold).await;
-
-        assert_eq!(
-            relayer.attempted_heights(),
-            vec![2 * PERIOD],
-            "{}",
-            pass.logs
-        );
-        assert!(!pass.logs.contains("ERROR"), "{}", pass.logs);
-        assert!(
-            pass.logs.lines().any(|l| l.contains(" INFO ")
-                && l.contains("already held by the Bitcoin L1 node: [\"c1\"]")),
-            "{}",
-            pass.logs
-        );
-
-        relayer.state.lock().unwrap().missing_batch_transfer.clear();
-        relayer.pass(Signatures::EveryInputAtThreshold).await;
-        assert_eq!(relayer.attempted_heights(), vec![2 * PERIOD]);
     }
 
     /// A checkpoint above the last recorded one is sent at each pass, held by the Bitcoin L1 node
-    /// after the first (info, no error), until the monitor records it.
+    /// after the first (info, no error), until the monitor records it; then no pass sends it.
     #[tokio::test]
     async fn the_relayer_sends_a_checkpoint_again_at_each_pass_until_the_monitor_records_it() {
         let _metric = METRIC.lock().await;
         let relayer = Relayer::new();
 
-        let first = relayer.pass(Signatures::EveryInputAtThreshold).await;
-        let second = relayer.pass(Signatures::EveryInputAtThreshold).await;
+        let mut passes = vec![];
+        for _ in 0..3 {
+            passes.push(relayer.pass(Signatures::EveryInputAtThreshold).await);
+        }
         relayer.state.lock().unwrap().recorded.push(PERIOD);
-        let third = relayer.pass(Signatures::EveryInputAtThreshold).await;
+        for _ in 0..2 {
+            passes.push(relayer.pass(Signatures::EveryInputAtThreshold).await);
+        }
 
-        assert_eq!([first.attempts, second.attempts, third.attempts], [1, 2, 2]);
-        for pass in [&first, &second] {
+        let heights: Vec<_> = passes.iter().map(|p| p.heights.clone()).collect();
+        assert_eq!(
+            heights,
+            [vec![PERIOD], vec![PERIOD], vec![PERIOD], vec![], vec![]]
+        );
+        for pass in &passes[..2] {
             assert!(!pass.logs.contains("ERROR"), "{}", pass.logs);
         }
         assert!(
-            second.logs.lines().any(|l| l.contains(" INFO ")
+            passes[1].logs.lines().any(|l| l.contains(" INFO ")
                 && l.contains("already held by the Bitcoin L1 node: [\"c1\",\"b1\"]")),
             "{}",
-            second.logs
+            passes[1].logs
         );
+        relayer.assert_attempts_carry_the_subnet_checkpoints();
+    }
+
+    /// A quorum event above the last recorded checkpoint for a checkpoint below it: no pass sends
+    /// that checkpoint again.
+    #[tokio::test]
+    async fn the_relayer_never_sends_again_for_itself_a_checkpoint_below_the_last_recorded_one() {
+        let _metric = METRIC.lock().await;
+        let relayer = Relayer::new();
+        let first = relayer.pass(Signatures::EveryInputAtThreshold).await;
+        assert_eq!(first.heights, vec![PERIOD]);
+        {
+            let mut state = relayer.state.lock().unwrap();
+            state.recorded = vec![3 * PERIOD];
+            state.later_events.insert(4 * PERIOD, PERIOD);
+        }
+
+        for _ in 0..3 {
+            let pass = relayer.pass(Signatures::EveryInputAtThreshold).await;
+            assert!(pass.heights.is_empty(), "{:?}", pass.heights);
+        }
+        relayer.assert_attempts_carry_the_subnet_checkpoints();
+    }
+
+    /// A checkpoint missing its batch-transfer transaction whose quorum event is also above the
+    /// last recorded checkpoint: each pass sends it and the checkpoint above once.
+    #[tokio::test]
+    async fn the_relayer_sends_a_listed_checkpoint_with_a_later_quorum_event_once_per_pass() {
+        let _metric = METRIC.lock().await;
+        let relayer = Relayer::new();
+        {
+            let mut state = relayer.state.lock().unwrap();
+            state
+                .checkpoints
+                .insert(2 * PERIOD, Signatures::EveryInputAtThreshold);
+            state.recorded = vec![PERIOD];
+            state.missing_batch_transfer = vec![PERIOD];
+            state.later_events.insert(2 * PERIOD, PERIOD);
+        }
+
+        for _ in 0..3 {
+            let pass = relayer.pass(Signatures::EveryInputAtThreshold).await;
+            assert_eq!(pass.heights, vec![PERIOD, 2 * PERIOD], "{}", pass.logs);
+        }
+        relayer.assert_attempts_carry_the_subnet_checkpoints();
     }
 
     /// The monitor records a checkpoint between the relayer's two queries of a pass: the
