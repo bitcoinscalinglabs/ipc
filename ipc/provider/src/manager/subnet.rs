@@ -396,6 +396,14 @@ pub trait BottomUpCheckpointRelayer: Send + Sync {
     ) -> Result<ChainEpoch>;
     /// The last confirmed/submitted checkpoint height.
     async fn last_bottom_up_checkpoint_height(&self, subnet_id: &SubnetID) -> Result<ChainEpoch>;
+    /// The subnet heights, in ascending order, of the recorded checkpoints whose batch-transfer
+    /// transaction is not recorded.
+    async fn checkpoints_missing_batch_transfer(
+        &self,
+        _subnet_id: &SubnetID,
+    ) -> Result<Vec<ChainEpoch>> {
+        Ok(vec![])
+    }
     /// Get the checkpoint period, i.e the number of blocks to submit bottom up checkpoints.
     async fn checkpoint_period(&self, subnet_id: &SubnetID) -> Result<ChainEpoch>;
     /// Get the checkpoint bundle at a specific height. If it does not exist, it will through error.

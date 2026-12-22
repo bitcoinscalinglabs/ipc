@@ -1556,6 +1556,19 @@ impl BottomUpCheckpointRelayer for BtcSubnetManager {
         Ok(height as ChainEpoch)
     }
 
+    async fn checkpoints_missing_batch_transfer(
+        &self,
+        subnet_id: &SubnetID,
+    ) -> anyhow::Result<Vec<ChainEpoch>> {
+        let result = self
+            .rpc_call(
+                "getcheckpointsmissingbatchtransfer",
+                json!({ "subnet_id": subnet_id.to_string() }),
+            )
+            .await?;
+        Ok(serde_json::from_value(result)?)
+    }
+
     async fn checkpoint_period(&self, subnet_id: &SubnetID) -> anyhow::Result<ChainEpoch> {
         tracing::info!("getting checkpoint period on btc with params: {subnet_id:?}");
         let genesis_info = self.get_genesis_info(subnet_id).await?;

@@ -10,7 +10,7 @@ use anyhow::{anyhow, Result};
 use futures_util::future::try_join_all;
 use fvm_shared::address::Address;
 use fvm_shared::clock::ChainEpoch;
-use ipc_api::checkpoint::{BottomUpCheckpointBundle, QuorumReachedEvent};
+use ipc_api::checkpoint::BottomUpCheckpointBundle;
 use ipc_api::subnet_id::NetworkType;
 use ipc_observability::{emit, serde::HexEncodableBlockHash};
 use ipc_wallet::{EthKeyAddress, PersistentKeyStore};
@@ -171,22 +171,25 @@ impl BottomUpCheckpointManager {
             })?;
         tracing::info!("last submission height: {last_checkpoint_epoch}");
 
+        // The recorded checkpoints whose batch-transfer transaction is not recorded, then the
+        // checkpoints above the last recorded one
+        let mut heights = self
+            .parent_handler
+            .checkpoints_missing_batch_transfer(&self.metadata.child.id)
+            .await
+            .map_err(|e| {
+                anyhow!("cannot obtain the checkpoints missing their batch-transfer transaction due to: {e:}")
+            })?;
+
         // Zero before the first EOTS quorum: the genesis block, nothing to submit yet.
         let current_height = self.child_handler.finalized_epoch().await?;
         let finalized_height = max(0, current_height - self.finalization_blocks);
         tracing::info!("last submission height: {last_checkpoint_epoch}, current height: {current_height}, finalized_height: {finalized_height}");
 
-        if finalized_height <= last_checkpoint_epoch {
-            return Ok(());
-        }
-
         let start = last_checkpoint_epoch + 1;
         tracing::debug!(
             "start querying quorum reached events from : {start} to {finalized_height}"
         );
-
-        let mut count = 0;
-        let mut all_submit_tasks = vec![];
 
         for h in start..=finalized_height {
             let events = self.child_handler.quorum_reached_events(h).await?;
@@ -206,48 +209,44 @@ impl BottomUpCheckpointManager {
                     tracing::debug!("event height already committed: {}", event.height);
                     continue;
                 }
-
-                let bundle = self
-                    .child_handler
-                    .checkpoint_bundle_at(event.height)
-                    .await?
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "expected checkpoint at height {} but none found",
-                            event.height
-                        )
-                    })?;
-
-                // TODO(themis): get PSBT for this checkpoint -> in the bundle
-                // TODO(themis): get PSBT signatures -> in the bundle
-                // TODO(themis): potentially update bundle to contain BTC signatures -> done
-
-                log::trace!("bottom up bundle: {bundle:?}");
-
-                // We support parallel checkpoint submission using FIFO order with a limited parallelism (controlled by
-                // the size of submission_semaphore).
-                // We need to acquire a permit (from a limited permit pool) before submitting a checkpoint.
-                // We may wait here until a permit is available.
-                let parent_handler_clone = Arc::clone(&self.parent_handler);
-                let submission_permit = self
-                    .submission_semaphore
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .unwrap();
-
-                all_submit_tasks.push(tokio::task::spawn(async move {
-                    let result =
-                        Self::submit_checkpoint(parent_handler_clone, submitter, bundle, event)
-                            .await;
-
-                    drop(submission_permit);
-                    result
-                }));
-
-                count += 1;
-                tracing::debug!("This round has asynchronously submitted {count} checkpoints",);
+                heights.push(event.height);
             }
+        }
+
+        let mut all_submit_tasks = vec![];
+        for height in heights {
+            let bundle = self
+                .child_handler
+                .checkpoint_bundle_at(height)
+                .await?
+                .ok_or_else(|| anyhow!("expected checkpoint at height {height} but none found"))?;
+
+            log::trace!("bottom up bundle: {bundle:?}");
+
+            // We support parallel checkpoint submission using FIFO order with a limited parallelism (controlled by
+            // the size of submission_semaphore).
+            // We need to acquire a permit (from a limited permit pool) before submitting a checkpoint.
+            // We may wait here until a permit is available.
+            let parent_handler_clone = Arc::clone(&self.parent_handler);
+            let submission_permit = self
+                .submission_semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .unwrap();
+
+            all_submit_tasks.push(tokio::task::spawn(async move {
+                let result =
+                    Self::submit_checkpoint(parent_handler_clone, submitter, bundle, height).await;
+
+                drop(submission_permit);
+                result
+            }));
+
+            tracing::debug!(
+                "This round has asynchronously submitted {} checkpoints",
+                all_submit_tasks.len()
+            );
         }
 
         tracing::debug!("Waiting for all submissions to finish");
@@ -261,20 +260,20 @@ impl BottomUpCheckpointManager {
         parent_handler: Arc<Box<dyn BottomUpCheckpointRelayer>>,
         submitter: Option<Address>,
         bundle: BottomUpCheckpointBundle,
-        event: QuorumReachedEvent,
+        height: ChainEpoch,
     ) -> Result<(), anyhow::Error> {
         // sanity checks and debug logs
         if bundle.checkpoint.subnet_id.parent_network_type() == Some(NetworkType::Btc) {
             if bundle.bitcoin_signatures.is_none() {
                 tracing::debug!(
                     "parent subnet is bitcoin but bitcoin signatures were not found for checkpoint at height {}",
-                    event.height
+                    height
                 );
             }
         } else if bundle.bitcoin_signatures.is_some() {
             tracing::debug!(
                 "parent subnet is evm but bitcoin signatures were found for checkpoint at height {}",
-                event.height
+                height
             );
         };
 
@@ -291,13 +290,13 @@ impl BottomUpCheckpointManager {
         {
             Ok(epoch) => epoch,
             Err(e) if e.downcast_ref::<SignaturesMissing>().is_some() => {
-                tracing::info!("bottom up checkpoint at height {}: {e}", event.height);
+                tracing::info!("bottom up checkpoint at height {}: {e}", height);
                 return Ok(());
             }
             Err(e) => {
                 let e = anyhow!(
                     "cannot submit bottom up checkpoint at height {} due to: {e}",
-                    event.height
+                    height
                 );
                 tracing::error!("{e}");
                 return Err(e);
@@ -306,11 +305,11 @@ impl BottomUpCheckpointManager {
 
         tracing::info!(
             "submitted bottom up checkpoint({}) in parent at height {}",
-            event.height,
+            height,
             epoch
         );
         emit(CheckpointSubmitted {
-            height: event.height,
+            height,
             hash: HexEncodableBlockHash(hash),
         });
         Ok(())
@@ -341,7 +340,7 @@ mod tests {
     use ipc_api::checkpoint::{
         consensus::{AggregatedStats, CompressedSummary},
         BitcoinCheckpointSignatureQuorum, BitcoinTx, BottomUpCheckpoint, CompressedActivityRollup,
-        Signature, UnsignedPsbt,
+        QuorumReachedEvent, Signature, UnsignedPsbt,
     };
     use ipc_api::subnet_id::SubnetID;
     use serde_json::{json, Value};
@@ -407,17 +406,11 @@ mod tests {
                 transfer_tx: BitcoinTx(String::new()),
             }),
         };
-        let event = QuorumReachedEvent {
-            obj_kind: 0,
-            height: 30,
-            obj_hash: vec![],
-            quorum_weight: TokenAmount::from_atto(0),
-        };
         logged(BottomUpCheckpointManager::submit_checkpoint(
             Arc::new(Box::new(manager)),
             None,
             bundle,
-            event,
+            30,
         ))
         .await
     }
@@ -505,8 +498,13 @@ mod tests {
         checkpoints: BTreeMap<ChainEpoch, Signatures>,
         /// The subnet heights of the checkpoint bundles read
         bundle_reads: Vec<ChainEpoch>,
-        /// The subnet heights of the checkpoints that the provider submitted
+        /// The subnet heights of the checkpoints that the provider submitted, once per submission
         submissions: Vec<ChainEpoch>,
+        /// The subnet heights of the checkpoints that the monitor recorded
+        recorded: Vec<ChainEpoch>,
+        /// The subnet heights of the recorded checkpoints whose batch-transfer transaction the
+        /// monitor has not recorded
+        missing_batch_transfer: Vec<ChainEpoch>,
     }
 
     /// A child subnet with the checkpoints of a `State`.
@@ -607,13 +605,17 @@ mod tests {
     }
 
     /// The provider's answer: it submits a checkpoint whose signatures reach every threshold and
-    /// answers a wait for signatures otherwise.
+    /// answers a wait for signatures otherwise. The Bitcoin L1 node holds a checkpoint once
+    /// submitted or recorded, and its batch-transfer transaction once submitted or recorded.
     fn provider_answer(state: &Mutex<State>, request: &Value) -> Value {
         let mut state = state.lock().unwrap();
         match request["method"].as_str().unwrap() {
             "getsubnetcheckpoint" => json!({"jsonrpc": "2.0", "id": 1, "result":
-                state.submissions.iter().max().map(|h| json!({"checkpoint_height": h}))
+                state.recorded.iter().max().map(|h| json!({"checkpoint_height": h}))
             }),
+            "getcheckpointsmissingbatchtransfer" => {
+                json!({"jsonrpc": "2.0", "id": 1, "result": state.missing_batch_transfer})
+            }
             "finalizecheckpointpsbt" => {
                 let height: ChainEpoch = request["params"]["unsigned_psbt_base64"]
                     .as_str()
@@ -622,9 +624,19 @@ mod tests {
                     .unwrap();
                 match state.checkpoints[&height] {
                     Signatures::EveryInputAtThreshold => {
+                        let submitted = state.submissions.contains(&height);
+                        let recorded = state.recorded.contains(&height);
+                        let mut already_held = vec![];
+                        if submitted || recorded {
+                            already_held.push("c1");
+                        }
+                        if submitted || recorded && !state.missing_batch_transfer.contains(&height)
+                        {
+                            already_held.push("b1");
+                        }
                         state.submissions.push(height);
                         json!({"jsonrpc": "2.0", "id": 1, "result": {
-                            "txid": "c1", "batch_transfer_txid": "b1", "already_held": []
+                            "txid": "c1", "batch_transfer_txid": "b1", "already_held": already_held
                         }})
                     }
                     _ => json!({"jsonrpc": "2.0", "id": 1, "error": {
@@ -714,6 +726,14 @@ mod tests {
                 requests,
                 _directory: directory,
             }
+        }
+
+        /// The subnet heights of the `finalizecheckpointpsbt` calls, in order.
+        fn attempted_heights(&self) -> Vec<ChainEpoch> {
+            self.attempts()
+                .iter()
+                .map(|a| a["unsigned_psbt_base64"].as_str().unwrap().parse().unwrap())
+                .collect()
         }
 
         /// The `finalizecheckpointpsbt` parameters, in order.
@@ -827,14 +847,75 @@ mod tests {
 
         let pass = relayer.pass(Signatures::OneInputBelowThreshold).await;
 
-        let heights: Vec<ChainEpoch> = relayer
-            .attempts()
-            .iter()
-            .map(|a| a["unsigned_psbt_base64"].as_str().unwrap().parse().unwrap())
-            .collect();
+        let heights = relayer.attempted_heights();
         let first = heights.iter().position(|h| *h == PERIOD).unwrap();
         let later = heights.iter().position(|h| *h == 2 * PERIOD).unwrap();
         assert!(later > first, "{heights:?}");
         assert_eq!(pass.submissions, vec![2 * PERIOD]);
+    }
+
+    /// Recorded checkpoints up to `4 * PERIOD`: at `2 * PERIOD` without its batch-transfer
+    /// transaction, the others with it or without one. A pass sends again only the checkpoint at
+    /// `2 * PERIOD`, which the Bitcoin L1 node holds, for its batch-transfer transaction; once the
+    /// monitor records that transaction, a pass sends nothing.
+    #[tokio::test]
+    async fn the_relayer_sends_again_only_a_missing_batch_transfer_transaction_below_the_last_recorded_checkpoint(
+    ) {
+        let _metric = METRIC.lock().await;
+        let relayer = Relayer::new();
+        {
+            let mut state = relayer.state.lock().unwrap();
+            for height in [2 * PERIOD, 3 * PERIOD, 4 * PERIOD] {
+                state
+                    .checkpoints
+                    .insert(height, Signatures::EveryInputAtThreshold);
+            }
+            state.recorded = vec![PERIOD, 2 * PERIOD, 3 * PERIOD, 4 * PERIOD];
+            state.missing_batch_transfer = vec![2 * PERIOD];
+        }
+
+        let pass = relayer.pass(Signatures::EveryInputAtThreshold).await;
+
+        assert_eq!(
+            relayer.attempted_heights(),
+            vec![2 * PERIOD],
+            "{}",
+            pass.logs
+        );
+        assert!(!pass.logs.contains("ERROR"), "{}", pass.logs);
+        assert!(
+            pass.logs.lines().any(|l| l.contains(" INFO ")
+                && l.contains("already held by the Bitcoin L1 node: [\"c1\"]")),
+            "{}",
+            pass.logs
+        );
+
+        relayer.state.lock().unwrap().missing_batch_transfer.clear();
+        relayer.pass(Signatures::EveryInputAtThreshold).await;
+        assert_eq!(relayer.attempted_heights(), vec![2 * PERIOD]);
+    }
+
+    /// A checkpoint above the last recorded one is sent at each pass, held by the Bitcoin L1 node
+    /// after the first (info, no error), until the monitor records it.
+    #[tokio::test]
+    async fn the_relayer_sends_a_checkpoint_again_at_each_pass_until_the_monitor_records_it() {
+        let _metric = METRIC.lock().await;
+        let relayer = Relayer::new();
+
+        let first = relayer.pass(Signatures::EveryInputAtThreshold).await;
+        let second = relayer.pass(Signatures::EveryInputAtThreshold).await;
+        relayer.state.lock().unwrap().recorded.push(PERIOD);
+        let third = relayer.pass(Signatures::EveryInputAtThreshold).await;
+
+        assert_eq!([first.attempts, second.attempts, third.attempts], [1, 2, 2]);
+        for pass in [&first, &second] {
+            assert!(!pass.logs.contains("ERROR"), "{}", pass.logs);
+        }
+        assert!(
+            second.logs.lines().any(|l| l.contains(" INFO ")
+                && l.contains("already held by the Bitcoin L1 node: [\"c1\",\"b1\"]")),
+            "{}",
+            second.logs
+        );
     }
 }
