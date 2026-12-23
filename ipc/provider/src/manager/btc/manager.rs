@@ -58,19 +58,20 @@ use num_traits::Zero;
 const MONITOR_BEHIND: i64 = -32004;
 /// The provider's answer while the signatures of an input are below its threshold.
 const SIGNATURES_MISSING: i64 = -32005;
-/// The provider's answer to a transaction whose fee needs the sender's confirmation
-const HIGH_FEE: i64 = -32006;
+/// The provider's answer to a transaction that needs the sender's confirmation
+const NEEDS_CONFIRMATION: i64 = -32006;
 
-/// A transaction refused for a high fee: the provider's error, with the fee rate it gives.
+/// A transaction refused without the sender's confirmation, for a high fee or a join near the
+/// cutoff: the provider's error, with the fee rate it gives.
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
-pub struct HighFee {
+pub struct NeedsConfirmation {
     /// In sat/vB
     pub fee_rate: u64,
     pub message: String,
 }
 
-/// Adds the sender's fee rate and confirmation of a high fee to `request`.
+/// Adds the sender's fee rate and confirmation to `request`.
 fn with_fee(mut request: Value, fee: BtcFee) -> Value {
     if let Some(fee_rate) = fee.fee_rate {
         request["fee_rate"] = json!(fee_rate);
@@ -199,7 +200,9 @@ impl BtcSubnetManager {
                 format!("JSON-RPC error: code={code}, message={message}, details={details}");
             let fee_rate = err_obj.pointer("/data/fee_rate").and_then(Value::as_u64);
             return match (code, fee_rate) {
-                (HIGH_FEE, Some(fee_rate)) => Err(HighFee { fee_rate, message }.into()),
+                (NEEDS_CONFIRMATION, Some(fee_rate)) => {
+                    Err(NeedsConfirmation { fee_rate, message }.into())
+                }
                 _ => Err(anyhow!(message)),
             };
         }
@@ -3281,18 +3284,21 @@ pub(crate) mod tests {
             0,
             json!({"jsonrpc": "2.0", "id": 1, "error": {
                 "code": -32006,
-                "message": "high fee: 0.00024 BTC at 120 sat/vB, fee rate above 100 sat/vB",
-                "data": {"fee": 24000, "fee_rate": 120, "condition": "fee rate above 100 sat/vB"},
+                "message": "needs the confirmation: fee 0.00024 BTC at 120 sat/vB, fee rate above 100 sat/vB",
+                "data": {"fee": 24000, "fee_rate": 120, "conditions": ["fee rate above 100 sat/vB"]},
             }}),
         );
         let error = manager
             .unstake_ue(test_subnet_id(), BtcFee::default())
             .await
             .unwrap_err();
-        assert_eq!(error.downcast_ref::<HighFee>().unwrap().fee_rate, 120);
+        assert_eq!(
+            error.downcast_ref::<NeedsConfirmation>().unwrap().fee_rate,
+            120
+        );
         assert!(
             error.to_string().contains(
-                "JSON-RPC error: code=-32006, message=high fee: 0.00024 BTC at 120 sat/vB"
+                "JSON-RPC error: code=-32006, message=needs the confirmation: fee 0.00024 BTC at 120 sat/vB"
             ),
             "{error}"
         );

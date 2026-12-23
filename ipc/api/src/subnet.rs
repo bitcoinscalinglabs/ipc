@@ -121,8 +121,8 @@ pub struct BtcConstructParams {
     pub fee: BtcFee,
 }
 
-/// The sender's fee rate and confirmation of a high fee for a Bitcoin transaction paid by the
-/// wallet or an exit transaction.
+/// The sender's fee rate and confirmation for a Bitcoin transaction paid by the wallet or an exit
+/// transaction.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BtcFee {
     /// In sat/vB; `None` leaves the fee rate to the provider

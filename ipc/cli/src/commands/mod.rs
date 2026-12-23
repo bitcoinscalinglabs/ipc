@@ -26,7 +26,7 @@ use fvm_shared::address::set_current_network;
 use ipc_api::subnet::BtcFee;
 use ipc_api::subnet_id::SubnetID;
 use ipc_provider::config::{Config, Subnet};
-use ipc_provider::manager::HighFee;
+use ipc_provider::manager::NeedsConfirmation;
 use std::fmt::Debug;
 use std::io::{self, IsTerminal};
 use std::path::Path;
@@ -186,7 +186,7 @@ pub struct FeeArgs {
         help = "The fee rate of the transaction (in whole sat/vB)"
     )]
     pub fee_rate: Option<u64>,
-    #[arg(long, help = "Confirm a high fee in advance")]
+    #[arg(long, help = "Confirm a high fee or a join near the cutoff in advance")]
     pub yes: bool,
 }
 
@@ -199,9 +199,9 @@ impl FeeArgs {
         }
     }
 
-    /// The fee of the request sent again after `error`. On a high fee, shows `error` and asks
-    /// `Send anyway? [y/N]` on a terminal: on yes, the confirmation at the fee rate of the error.
-    /// Otherwise `error`.
+    /// The fee of the request sent again after `error`. On an error that needs the confirmation,
+    /// shows `error` and asks `Send anyway? [y/N]` on a terminal: on yes, the confirmation at the
+    /// fee rate of the error. Otherwise `error`.
     pub fn again(&self, error: anyhow::Error) -> Result<BtcFee> {
         let stdin = io::stdin();
         let terminal = stdin.is_terminal().then(|| stdin.lock());
@@ -214,8 +214,10 @@ impl FeeArgs {
         error: anyhow::Error,
         terminal: Option<impl io::BufRead>,
     ) -> Result<BtcFee> {
-        let high_fee_rate = error.downcast_ref::<HighFee>().map(|high| high.fee_rate);
-        let (Some(fee_rate), Some(mut terminal)) = (high_fee_rate, terminal) else {
+        let fee_rate = error
+            .downcast_ref::<NeedsConfirmation>()
+            .map(|e| e.fee_rate);
+        let (Some(fee_rate), Some(mut terminal)) = (fee_rate, terminal) else {
             return Err(error);
         };
         println!("{error}");
@@ -252,7 +254,7 @@ mod tests {
     use clap::{Args, Parser};
     use fvm_shared::econ::TokenAmount;
     use ipc_api::subnet::BtcFee;
-    use ipc_provider::manager::HighFee;
+    use ipc_provider::manager::NeedsConfirmation;
 
     #[test]
     fn test_amount() {
@@ -309,36 +311,47 @@ mod tests {
         assert!(has_fee_args::<BtcFundArgs>());
     }
 
-    fn high_fee() -> anyhow::Error {
-        HighFee {
+    fn needs_confirmation(condition: &str) -> anyhow::Error {
+        NeedsConfirmation {
             fee_rate: 120,
-            message: "JSON-RPC error: code=-32006, message=high fee".into(),
+            message: format!(
+                "JSON-RPC error: code=-32006, message=needs the confirmation: {condition}"
+            ),
         }
         .into()
     }
 
     #[test]
-    fn a_high_fee_is_sent_again_on_yes_with_the_confirmation_and_the_fee_rate_of_the_error() {
+    fn a_high_fee_or_a_join_near_the_cutoff_is_sent_again_on_yes_with_the_confirmation_and_the_fee_rate_of_the_error(
+    ) {
         let fee = FeeArgs {
             fee_rate: Some(5),
             yes: false,
         };
-        assert_eq!(
-            fee.again_with(high_fee(), Some(&b"y\n"[..])).unwrap(),
-            BtcFee {
-                fee_rate: Some(120),
-                confirm: true
+        for condition in ["fee rate above 100 sat/vB", "join near the cutoff"] {
+            let error = || needs_confirmation(condition);
+            assert_eq!(
+                fee.again_with(error(), Some(&b"y\n"[..])).unwrap(),
+                BtcFee {
+                    fee_rate: Some(120),
+                    confirm: true
+                },
+                "{condition}"
+            );
+            for answer in ["\n", "n\n", "no\n"] {
+                let error = fee
+                    .again_with(error(), Some(answer.as_bytes()))
+                    .unwrap_err();
+                assert!(error.to_string().contains(condition), "{answer:?}");
+                assert!(error.downcast_ref::<NeedsConfirmation>().is_some());
             }
-        );
-        for answer in ["\n", "n\n", "no\n"] {
-            let error = fee
-                .again_with(high_fee(), Some(answer.as_bytes()))
-                .unwrap_err();
-            assert!(error.downcast_ref::<HighFee>().is_some(), "{answer:?}");
+            // Without a terminal
+            let error = fee.again_with(error(), None::<&[u8]>).unwrap_err();
+            assert!(
+                error.downcast_ref::<NeedsConfirmation>().is_some(),
+                "{condition}"
+            );
         }
-        // Without a terminal
-        let error = fee.again_with(high_fee(), None::<&[u8]>).unwrap_err();
-        assert!(error.downcast_ref::<HighFee>().is_some());
         // Another error
         let error = fee
             .again_with(anyhow::anyhow!("refused"), Some(&b"y\n"[..]))
