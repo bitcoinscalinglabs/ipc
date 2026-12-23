@@ -45,3 +45,10 @@ struct CarriedSlashOutput {
     bytes32 output;
     uint32 count;
 }
+
+/// @dev The fee rate `r_h` of a checkpoint in sat/vB, 0 while it has none, and the subnet height of the subnet
+/// block that recorded it.
+struct CheckpointFeeRate {
+    uint32 rate;
+    uint256 recordedAt;
+}

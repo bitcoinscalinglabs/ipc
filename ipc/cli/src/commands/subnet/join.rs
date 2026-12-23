@@ -5,14 +5,14 @@
 use async_trait::async_trait;
 use clap::{Args, Subcommand};
 
-use ipc_api::{subnet_id::SubnetID, token_amount_from_satoshi};
+use ipc_api::{subnet::BtcFee, subnet_id::SubnetID, token_amount_from_satoshi};
 use ipc_provider::{config::subnet::NetworkType, IpcProvider};
 
 use num_traits::Zero;
 use std::{fmt::Debug, str::FromStr};
 
 use crate::{
-    f64_to_token_amount, get_ipc_provider, require_fil_addr_from_str, CommandLineHandler,
+    f64_to_token_amount, get_ipc_provider, require_fil_addr_from_str, CommandLineHandler, FeeArgs,
     GlobalArguments,
 };
 
@@ -83,6 +83,7 @@ impl JoinSubnet {
                 None,
                 None,
                 None,
+                BtcFee::default(),
             )
             .await?;
         println!("joined at epoch: {epoch}");
@@ -101,17 +102,25 @@ impl JoinSubnet {
             None => None,
         };
 
-        let epoch = provider
-            .join_subnet(
-                subnet_id,
-                from,
-                token_amount_from_satoshi(btc_args.collateral),
-                Some(btc_args.ip.clone()),
-                Some(btc_args.backup_address.clone()),
-                None,
-                None,
-            )
-            .await?;
+        let mut fee = btc_args.fee.first();
+        let epoch = loop {
+            let joined = provider
+                .join_subnet(
+                    subnet_id.clone(),
+                    from,
+                    token_amount_from_satoshi(btc_args.collateral),
+                    Some(btc_args.ip.clone()),
+                    Some(btc_args.backup_address.clone()),
+                    None,
+                    None,
+                    fee,
+                )
+                .await;
+            match joined {
+                Err(e) => fee = btc_args.fee.again(e)?,
+                Ok(epoch) => break epoch,
+            }
+        };
         println!("join transaction submitted at height: {epoch}");
 
         Ok(())
@@ -170,6 +179,8 @@ pub struct BtcJoinArgs {
     pub ip: String,
     #[arg(long, help = "The backup address of the validator")]
     pub backup_address: String,
+    #[command(flatten)]
+    pub fee: FeeArgs,
 }
 
 /// The command to stake in a subnet from validator
@@ -192,7 +203,12 @@ impl CommandLineHandler for StakeSubnet {
                     None => None,
                 };
                 provider
-                    .stake(subnet, from, f64_to_token_amount(fevm_args.collateral)?)
+                    .stake(
+                        subnet,
+                        from,
+                        f64_to_token_amount(fevm_args.collateral)?,
+                        BtcFee::default(),
+                    )
                     .await?;
             }
             StakeSpecifiedNetwork::Btc(btc_args) => {
@@ -200,13 +216,21 @@ impl CommandLineHandler for StakeSubnet {
                     Some(address) => Some(require_fil_addr_from_str(address)?),
                     None => None,
                 };
-                provider
-                    .stake(
-                        subnet,
-                        validator_address,
-                        token_amount_from_satoshi(btc_args.collateral),
-                    )
-                    .await?;
+                let mut fee = btc_args.fee.first();
+                loop {
+                    let staked = provider
+                        .stake(
+                            subnet.clone(),
+                            validator_address,
+                            token_amount_from_satoshi(btc_args.collateral),
+                            fee,
+                        )
+                        .await;
+                    match staked {
+                        Err(e) => fee = btc_args.fee.again(e)?,
+                        Ok(()) => break,
+                    }
+                }
             }
         }
 
@@ -248,6 +272,8 @@ pub struct BtcStakeArgs {
     pub validator_address: Option<String>,
     #[arg(long, help = "The collateral to stake in the subnet (in sats)")]
     pub collateral: u64,
+    #[command(flatten)]
+    pub fee: FeeArgs,
 }
 
 /// The command to unstake in a subnet from validator

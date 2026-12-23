@@ -6,12 +6,12 @@ use async_trait::async_trait;
 use clap::{Args, Subcommand};
 use fvm_shared::bigint::BigInt;
 use fvm_shared::econ::TokenAmount;
-use ipc_api::{subnet_id::SubnetID, token_amount_from_satoshi};
+use ipc_api::{subnet::BtcFee, subnet_id::SubnetID, token_amount_from_satoshi};
 use num_traits::Num;
 use std::{fmt::Debug, str::FromStr};
 
 use crate::{
-    f64_to_token_amount, get_ipc_provider, require_fil_addr_from_str, CommandLineHandler,
+    f64_to_token_amount, get_ipc_provider, require_fil_addr_from_str, CommandLineHandler, FeeArgs,
     GlobalArguments,
 };
 
@@ -51,6 +51,7 @@ impl CommandLineHandler for Fund {
                             from,
                             to,
                             f64_to_token_amount(fevm_fund_args.amount)?,
+                            BtcFee::default(),
                         )
                         .await?,
                 );
@@ -60,18 +61,24 @@ impl CommandLineHandler for Fund {
                     Some(address) => Some(require_fil_addr_from_str(address)?),
                     None => None,
                 };
-                println!(
-                    "fund transaction submitted at height: {:?}",
-                    provider
+                let mut fee = btc_fund_args.fee.first();
+                let height = loop {
+                    let funded = provider
                         .fund(
-                            subnet,
+                            subnet.clone(),
                             None,
                             None,
                             to,
                             token_amount_from_satoshi(btc_fund_args.amount),
+                            fee,
                         )
-                        .await?,
-                );
+                        .await;
+                    match funded {
+                        Err(e) => fee = btc_fund_args.fee.again(e)?,
+                        Ok(height) => break height,
+                    }
+                };
+                println!("fund transaction submitted at height: {height:?}");
             }
         }
 
@@ -117,6 +124,8 @@ pub struct BtcFundArgs {
     pub to: Option<String>,
     #[arg(help = "The amount to fund (in sats)")]
     pub amount: u64,
+    #[command(flatten)]
+    pub fee: FeeArgs,
 }
 
 pub struct PreFund;

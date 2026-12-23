@@ -14,7 +14,7 @@ use ipc_api::checkpoint::{BottomUpCheckpointBundle, QuorumReachedEvent};
 use ipc_api::evm::payload_to_evm_address;
 use ipc_api::staking::{StakingChangeRequest, ValidatorInfo};
 use ipc_api::subnet::{
-    BtcFundParams, BtcJoinParams, BtcKillSubnetParams, ConstructParams, EthFundParams,
+    BtcFee, BtcFundParams, BtcJoinParams, BtcKillSubnetParams, ConstructParams, EthFundParams,
     EthJoinParams, EthKillSubnetParams, FundParams, JoinParams, KillSubnetParams, PreFundParams,
 };
 use ipc_api::{cross::IpcEnvelope, subnet_id::SubnetID};
@@ -284,6 +284,7 @@ impl IpcProvider {
         backup_address: Option<String>,
         epochs: Option<u32>,
         eots_nonces: Option<(u64, u32)>,
+        fee: BtcFee,
     ) -> anyhow::Result<ChainEpoch> {
         if epochs.is_some() {
             self.require_bitcoin_parent(&subnet)?;
@@ -334,6 +335,7 @@ impl IpcProvider {
                     backup_address,
                     epochs,
                     eots_nonces,
+                    fee,
                 })
             }
         };
@@ -379,6 +381,7 @@ impl IpcProvider {
         subnet: SubnetID,
         from: Option<Address>,
         collateral: TokenAmount,
+        fee: BtcFee,
     ) -> anyhow::Result<()> {
         let parent = subnet.parent().ok_or_else(|| anyhow!("no parent found"))?;
         let parent_conn = self.get_connection(&parent)?;
@@ -416,6 +419,7 @@ impl IpcProvider {
                     backup_address: String::new(),
                     epochs: None,
                     eots_nonces: None,
+                    fee,
                 })
             }
         };
@@ -475,6 +479,7 @@ impl IpcProvider {
                     backup_address: String::new(),
                     epochs: None,
                     eots_nonces: None,
+                    fee: BtcFee::default(),
                 })
             }
         };
@@ -486,10 +491,11 @@ impl IpcProvider {
     pub async fn unstake_ue(
         &mut self,
         subnet: SubnetID,
+        fee: BtcFee,
     ) -> anyhow::Result<crate::manager::ExitTransaction> {
         let parent = subnet.parent().ok_or_else(|| anyhow!("no parent found"))?;
         let parent_conn = self.get_connection(&parent)?;
-        parent_conn.manager().unstake_ue(subnet).await
+        parent_conn.manager().unstake_ue(subnet, fee).await
     }
 
     /// Gives the parent's provider the validator key of `subnet` in the file `path`, and returns
@@ -600,6 +606,7 @@ impl IpcProvider {
         from: Option<Address>,
         to: Option<Address>,
         amount: TokenAmount,
+        fee: BtcFee,
     ) -> anyhow::Result<ChainEpoch> {
         let parent = subnet.parent().ok_or_else(|| anyhow!("no parent found"))?;
         let parent_conn = self.get_connection(&parent)?;
@@ -626,6 +633,7 @@ impl IpcProvider {
                     subnet_id: subnet,
                     dst_address,
                     amount,
+                    fee,
                 })
             }
         };

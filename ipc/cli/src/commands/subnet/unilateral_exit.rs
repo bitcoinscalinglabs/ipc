@@ -7,7 +7,9 @@ use clap::Args;
 use ipc_api::{subnet_id::SubnetID, token_amount_from_satoshi};
 use std::{fmt::Debug, str::FromStr};
 
-use crate::{get_ipc_provider, require_fil_addr_from_str, CommandLineHandler, GlobalArguments};
+use crate::{
+    get_ipc_provider, require_fil_addr_from_str, CommandLineHandler, FeeArgs, GlobalArguments,
+};
 
 /// Joins a subnet with the collateral locked under the validator's own unilateral-exit script
 pub struct JoinUe;
@@ -28,17 +30,25 @@ impl CommandLineHandler for JoinUe {
             None => None,
         };
 
-        let epoch = provider
-            .join_subnet(
-                subnet,
-                from,
-                token_amount_from_satoshi(arguments.collateral),
-                Some(arguments.ip.clone()),
-                Some(arguments.backup_address.clone()),
-                Some(arguments.epochs),
-                Some((arguments.eots_nonce_start, arguments.eots_nonce_count)),
-            )
-            .await?;
+        let mut fee = arguments.fee.first();
+        let epoch = loop {
+            let joined = provider
+                .join_subnet(
+                    subnet.clone(),
+                    from,
+                    token_amount_from_satoshi(arguments.collateral),
+                    Some(arguments.ip.clone()),
+                    Some(arguments.backup_address.clone()),
+                    Some(arguments.epochs),
+                    Some((arguments.eots_nonce_start, arguments.eots_nonce_count)),
+                    fee,
+                )
+                .await;
+            match joined {
+                Err(e) => fee = arguments.fee.again(e)?,
+                Ok(epoch) => break epoch,
+            }
+        };
         println!("join-ue transaction submitted at height: {epoch}");
         Ok(())
     }
@@ -77,6 +87,8 @@ pub struct JoinUeArgs {
         help = "The number of subnet heights the EOTS nonce commitment covers"
     )]
     pub eots_nonce_count: u32,
+    #[command(flatten)]
+    pub fee: FeeArgs,
 }
 
 /// Spends the validator's matured unilateral-exit collaterals to its backup address
@@ -91,7 +103,13 @@ impl CommandLineHandler for UnstakeUe {
 
         let mut provider = get_ipc_provider(global)?;
         let subnet = SubnetID::from_str(&arguments.subnet)?;
-        let tx = provider.unstake_ue(subnet).await?;
+        let mut fee = arguments.fee.first();
+        let tx = loop {
+            match provider.unstake_ue(subnet.clone(), fee).await {
+                Err(e) => fee = arguments.fee.again(e)?,
+                Ok(tx) => break tx,
+            }
+        };
         println!(
             "unstake-ue transaction submitted: txid {}; {} sats of collateral spent, paid minus the fee to {}",
             tx.txid, tx.amount, tx.address
@@ -108,6 +126,8 @@ impl CommandLineHandler for UnstakeUe {
 pub struct UnstakeUeArgs {
     #[arg(long, help = "The subnet the validator joined with join-ue")]
     pub subnet: String,
+    #[command(flatten)]
+    pub fee: FeeArgs,
 }
 #[cfg(test)]
 mod tests {

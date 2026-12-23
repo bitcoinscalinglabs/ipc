@@ -2,4 +2,4 @@ mod manager;
 
 #[cfg(test)]
 pub(crate) use manager::tests;
-pub use manager::BtcSubnetManager;
+pub use manager::{BtcSubnetManager, HighFee};

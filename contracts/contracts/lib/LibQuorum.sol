@@ -20,18 +20,20 @@ library LibQuorum {
     /// @param membershipProof - a Merkle proof that the validator was in the membership at height `height` with weight `weight`
     /// @param weight - the weight of the validator
     /// @param signature - the signature of the object we are agreen on
+    /// @return recoveredSignatory - the signer
     function addQuorumSignature(
         QuorumMap storage self,
         uint256 height,
         bytes32[] memory membershipProof,
         uint256 weight,
         bytes memory signature
-    ) internal {
+    ) internal returns (address recoveredSignatory) {
         // get quorum info for height
         QuorumInfo storage info = self.quorumInfo[height];
 
+        ECDSA.RecoverError err;
         // slither-disable-next-line unused-return
-        (address recoveredSignatory, ECDSA.RecoverError err, ) = ECDSA.tryRecover(info.hash, signature);
+        (recoveredSignatory, err, ) = ECDSA.tryRecover(info.hash, signature);
         if (err != ECDSA.RecoverError.NoError) {
             revert InvalidSignature();
         }

@@ -302,10 +302,11 @@ where
                     }
 
                     if !to_sign.is_empty() {
-                        checkpoint::set_previous_heights(
+                        checkpoint::set_previous_heights_and_fee_rates(
                             &self.gateway,
                             &mut state,
                             period,
+                            final_height,
                             &mut to_sign,
                         );
                         let client = self.client.clone();

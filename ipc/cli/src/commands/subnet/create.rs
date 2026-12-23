@@ -22,7 +22,9 @@ use ipc_provider::IpcProvider;
 
 use crate::commands::get_ipc_provider;
 use crate::commands::subnet::ZERO_ADDRESS;
-use crate::{f64_to_token_amount, require_fil_addr_from_str, CommandLineHandler, GlobalArguments};
+use crate::{
+    f64_to_token_amount, require_fil_addr_from_str, CommandLineHandler, FeeArgs, GlobalArguments,
+};
 
 const DEFAULT_ACTIVE_VALIDATORS: u16 = 100;
 
@@ -131,7 +133,7 @@ impl CreateSubnet {
             .map(|str| str.to_string())
             .collect();
 
-        let construct_params = ConstructParams::Btc(BtcConstructParams {
+        let mut construct_params = BtcConstructParams {
             parent: parent.clone(),
             min_validators: arguments.min_validators,
             min_validator_stake: token_amount_from_satoshi(btc_args.min_validator_stake),
@@ -148,13 +150,16 @@ impl CreateSubnet {
             min_deposit: token_amount_from_satoshi(btc_args.min_deposit),
             kill_vote_period: btc_args.kill_vote_period,
             kill_delay_period: btc_args.kill_delay_period,
-        });
+            fee: btc_args.fee.first(),
+        };
 
-        let addr = provider
-            .create_subnet(None, parent, construct_params)
-            .await?;
-
-        Ok(addr)
+        loop {
+            let params = ConstructParams::Btc(construct_params.clone());
+            match provider.create_subnet(None, parent.clone(), params).await {
+                Err(e) => construct_params.fee = btc_args.fee.again(e)?,
+                created => return created,
+            }
+        }
     }
 }
 
@@ -345,6 +350,9 @@ pub struct BtcArgs {
         help = "The number of epochs a subnet marked to be killed stays operational"
     )]
     pub kill_delay_period: u64,
+
+    #[command(flatten)]
+    pub fee: FeeArgs,
 }
 #[cfg(test)]
 mod tests {

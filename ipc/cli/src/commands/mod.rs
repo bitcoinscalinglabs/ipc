@@ -23,10 +23,12 @@ use fvm_shared::econ::TokenAmount;
 use ipc_api::ethers_address_to_fil_address;
 
 use fvm_shared::address::set_current_network;
+use ipc_api::subnet::BtcFee;
 use ipc_api::subnet_id::SubnetID;
 use ipc_provider::config::{Config, Subnet};
+use ipc_provider::manager::HighFee;
 use std::fmt::Debug;
-use std::io;
+use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -174,6 +176,63 @@ pub(crate) fn require_fil_addr_from_str(s: &str) -> anyhow::Result<fvm_shared::a
     Ok(addr)
 }
 
+/// `--fee-rate` and `--yes` of a command that submits a Bitcoin transaction paid by the wallet or
+/// an exit transaction.
+#[derive(Debug, Clone, Copy, clap::Args)]
+pub struct FeeArgs {
+    #[arg(
+        long,
+        value_name = "SAT/VB",
+        help = "The fee rate of the transaction (in whole sat/vB)"
+    )]
+    pub fee_rate: Option<u64>,
+    #[arg(long, help = "Confirm a high fee in advance")]
+    pub yes: bool,
+}
+
+impl FeeArgs {
+    /// The fee of the first request.
+    pub fn first(&self) -> BtcFee {
+        BtcFee {
+            fee_rate: self.fee_rate,
+            confirm: self.yes,
+        }
+    }
+
+    /// The fee of the request sent again after `error`. On a high fee, shows `error` and asks
+    /// `Send anyway? [y/N]` on a terminal: on yes, the confirmation at the fee rate of the error.
+    /// Otherwise `error`.
+    pub fn again(&self, error: anyhow::Error) -> Result<BtcFee> {
+        let stdin = io::stdin();
+        let terminal = stdin.is_terminal().then(|| stdin.lock());
+        self.again_with(error, terminal)
+    }
+
+    /// `again` reading the answer from `terminal`, `None` without a terminal.
+    fn again_with(
+        &self,
+        error: anyhow::Error,
+        terminal: Option<impl io::BufRead>,
+    ) -> Result<BtcFee> {
+        let high_fee_rate = error.downcast_ref::<HighFee>().map(|high| high.fee_rate);
+        let (Some(fee_rate), Some(mut terminal)) = (high_fee_rate, terminal) else {
+            return Err(error);
+        };
+        println!("{error}");
+        print!("Send anyway? [y/N] ");
+        io::Write::flush(&mut io::stdout())?;
+        let mut answer = String::new();
+        terminal.read_line(&mut answer)?;
+        match answer.trim().to_lowercase().as_str() {
+            "y" | "yes" => Ok(BtcFee {
+                fee_rate: Some(fee_rate),
+                confirm: true,
+            }),
+            _ => Err(error),
+        }
+    }
+}
+
 /// Get the subnet configuration from the config path
 pub(crate) fn get_subnet_config(
     config_path: impl AsRef<Path>,
@@ -189,12 +248,101 @@ pub(crate) fn get_subnet_config(
 
 #[cfg(test)]
 mod tests {
-    use crate::f64_to_token_amount;
+    use crate::{f64_to_token_amount, FeeArgs};
+    use clap::{Args, Parser};
     use fvm_shared::econ::TokenAmount;
+    use ipc_api::subnet::BtcFee;
+    use ipc_provider::manager::HighFee;
 
     #[test]
     fn test_amount() {
         let amount = f64_to_token_amount(1000000.1f64).unwrap();
         assert_eq!(amount, TokenAmount::from_nano(1000000100000000u128));
+    }
+
+    #[derive(Debug, Parser)]
+    struct Command {
+        #[command(flatten)]
+        fee: FeeArgs,
+    }
+
+    #[test]
+    fn fee_rate_is_a_whole_number_of_sat_per_vb_and_yes_confirms_in_the_first_request() {
+        let parse = |args: &[&str]| Command::try_parse_from([&["x"], args].concat());
+        let fee = parse(&["--fee-rate", "5"]).unwrap().fee;
+        assert_eq!(
+            fee.first(),
+            BtcFee {
+                fee_rate: Some(5),
+                confirm: false
+            }
+        );
+        let fee = parse(&["--yes"]).unwrap().fee;
+        assert_eq!(
+            fee.first(),
+            BtcFee {
+                fee_rate: None,
+                confirm: true
+            }
+        );
+        for bad in ["-1", "2.5"] {
+            assert!(parse(&["--fee-rate", bad]).is_err(), "{bad}");
+        }
+    }
+
+    fn has_fee_args<A: Args>() -> bool {
+        let command = A::augment_args(clap::Command::new("x"));
+        ["fee-rate", "yes"]
+            .iter()
+            .all(|long| command.get_arguments().any(|a| a.get_long() == Some(long)))
+    }
+
+    #[test]
+    fn commands_of_wallet_paid_transactions_and_of_the_exit_transaction_take_the_fee_args() {
+        use crate::commands::crossmsg::fund::BtcFundArgs;
+        use crate::commands::subnet::{create::BtcArgs, join::*, unilateral_exit::*};
+        assert!(has_fee_args::<BtcArgs>());
+        assert!(has_fee_args::<BtcJoinArgs>());
+        assert!(has_fee_args::<BtcStakeArgs>());
+        assert!(has_fee_args::<JoinUeArgs>());
+        assert!(has_fee_args::<UnstakeUeArgs>());
+        assert!(has_fee_args::<BtcFundArgs>());
+    }
+
+    fn high_fee() -> anyhow::Error {
+        HighFee {
+            fee_rate: 120,
+            message: "JSON-RPC error: code=-32006, message=high fee".into(),
+        }
+        .into()
+    }
+
+    #[test]
+    fn a_high_fee_is_sent_again_on_yes_with_the_confirmation_and_the_fee_rate_of_the_error() {
+        let fee = FeeArgs {
+            fee_rate: Some(5),
+            yes: false,
+        };
+        assert_eq!(
+            fee.again_with(high_fee(), Some(&b"y\n"[..])).unwrap(),
+            BtcFee {
+                fee_rate: Some(120),
+                confirm: true
+            }
+        );
+        for answer in ["\n", "n\n", "no\n"] {
+            let error = fee
+                .again_with(high_fee(), Some(answer.as_bytes()))
+                .unwrap_err();
+            assert!(error.downcast_ref::<HighFee>().is_some(), "{answer:?}");
+        }
+        // Without a terminal
+        let error = fee.again_with(high_fee(), None::<&[u8]>).unwrap_err();
+        assert!(error.downcast_ref::<HighFee>().is_some());
+        // Another error
+        let error = fee
+            .again_with(anyhow::anyhow!("refused"), Some(&b"y\n"[..]))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "refused");
     }
 }

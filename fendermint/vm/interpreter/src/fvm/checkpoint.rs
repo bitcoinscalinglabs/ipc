@@ -330,6 +330,8 @@ pub struct CheckpointToSign {
     pub bitcoin_signature: bool,
     /// The height of the previous checkpoint, set for a Bitcoin signature
     pub previous_height: Option<u64>,
+    /// The checkpoint's fee rate `r_h` in sat/vB, set for a Bitcoin signature
+    pub fee_rate: u32,
 }
 
 /// ABCI query path of the parent finality in the state that Fendermint stores at the query
@@ -353,28 +355,53 @@ pub fn previous_checkpoint_height(
     Ok(None)
 }
 
-/// Sets the height of the previous checkpoint of every checkpoint in `to_sign` that needs a
-/// Bitcoin signature. A checkpoint whose previous checkpoint cannot be read gets no Bitcoin
-/// signature.
-pub fn set_previous_heights<DB>(
+/// The fee rate `r_h` of a checkpoint for its Bitcoin signatures: none while the checkpoint has no
+/// rate or the subnet block that recorded it is above the subnet final height.
+pub fn fee_rate_to_sign(rate: u32, recorded_at: u64, final_height: u64) -> Option<u32> {
+    (rate > 0 && recorded_at <= final_height).then_some(rate)
+}
+
+/// Sets the height of the previous checkpoint and the fee rate of every checkpoint in `to_sign`
+/// that needs a Bitcoin signature. A checkpoint without a fee rate to sign at, or whose fee rate
+/// or previous checkpoint cannot be read, gets no Bitcoin signature.
+pub fn set_previous_heights_and_fee_rates<DB>(
     gateway: &GatewayCaller<DB>,
     state: &mut FvmExecState<DB>,
     period: u64,
+    final_height: u64,
     to_sign: &mut [CheckpointToSign],
 ) where
     DB: Blockstore + Send + Sync + Clone + 'static,
 {
     for cp in to_sign.iter_mut().filter(|cp| cp.bitcoin_signature) {
         let height = cp.checkpoint.block_height.as_u64();
-        match previous_checkpoint_height(height, period, |h| {
-            Ok(gateway.bottom_up_checkpoint(state, h)?.is_some())
-        }) {
-            Ok(previous) => cp.previous_height = previous,
+        let mut read = || -> anyhow::Result<Option<(Option<u64>, u32)>> {
+            let (rate, recorded_at) = gateway.checkpoint_fee_rate(state, height)?;
+            let Some(rate) = fee_rate_to_sign(rate, recorded_at, final_height) else {
+                return Ok(None);
+            };
+            let previous = previous_checkpoint_height(height, period, |h| {
+                Ok(gateway.bottom_up_checkpoint(state, h)?.is_some())
+            })?;
+            Ok(Some((previous, rate)))
+        };
+        match read() {
+            Ok(Some((previous, rate))) => {
+                cp.previous_height = previous;
+                cp.fee_rate = rate;
+            }
+            Ok(None) => {
+                tracing::info!(
+                    height,
+                    "no Bitcoin signature yet: no fee rate in a final subnet block"
+                );
+                cp.bitcoin_signature = false;
+            }
             Err(e) => {
                 tracing::error!(
                     error = %format!("{e:#}"),
                     height,
-                    "no Bitcoin signature: failed to find the previous checkpoint"
+                    "no Bitcoin signature: failed to read the fee rate or the previous checkpoint"
                 );
                 cp.bitcoin_signature = false;
             }
@@ -444,6 +471,7 @@ where
                 checkpoint_signature: true,
                 bitcoin_signature: true,
                 previous_height: None,
+                fee_rate: 0,
             });
         }
     }
@@ -497,6 +525,7 @@ pub fn resign_plan(
                     checkpoint_signature: true,
                     bitcoin_signature: false,
                     previous_height: None,
+                    fee_rate: 0,
                 },
             );
         }
@@ -509,6 +538,7 @@ pub fn resign_plan(
                 checkpoint_signature: false,
                 bitcoin_signature: false,
                 previous_height: None,
+                fee_rate: 0,
             })
             .bitcoin_signature = true;
     }
@@ -624,20 +654,34 @@ where
 
     let block_hash = cp.checkpoint.block_hash;
     let previous_height = cp.previous_height;
+    let fee_rate = cp.fee_rate;
     let checkpoint = convert_checkpoint(cp.checkpoint)?;
 
+    // Without a fee estimate, the Bitcoin signatures still go out.
     if cp.checkpoint_signature {
-        broadcast_signature(
-            &validator_ctx.broadcaster,
-            gateway,
-            checkpoint.clone(),
-            &power_table,
-            &validator,
-            &validator_ctx.secret_key,
-            chain_id,
-        )
-        .await
-        .context("failed to broadcast checkpoint signature")?;
+        let signed = async {
+            let fee_estimate = parent_manager
+                .as_ref()
+                .ok_or_else(|| anyhow!("the fee estimate needs the parent manager"))?
+                .fee_estimate()
+                .await
+                .context("failed to get the fee estimate")?;
+            broadcast_signature(
+                &validator_ctx.broadcaster,
+                gateway,
+                checkpoint.clone(),
+                &power_table,
+                &validator,
+                &validator_ctx.secret_key,
+                chain_id,
+                u32::try_from(fee_estimate).context("fee estimate above u32")?,
+            )
+            .await
+            .context("failed to broadcast checkpoint signature")
+        };
+        if let Err(e) = signed.await {
+            tracing::error!(error = %format!("{e:#}"), height = height.value(), "checkpoint signature not sent");
+        }
     }
 
     // The checkpoint's ABI subnet ID omits the parent network type: `subnet_id` gives it.
@@ -675,6 +719,7 @@ where
             chain_id,
             decode_slash_pre_signatures(&data)?,
             (parent_finality, previous_parent_finality),
+            fee_rate,
         )
         .await
         .context("failed to broadcast bitcoin signature")?;
@@ -726,7 +771,8 @@ fn parent_is_bitcoin(subnet_id: &Option<ipc_api::subnet_id::SubnetID>) -> bool {
     false
 }
 
-/// `parent_finalities` holds `P_h` of the checkpoint and `P_{h'}` of the previous checkpoint.
+/// `parent_finalities` holds `P_h` of the checkpoint and `P_{h'}` of the previous checkpoint,
+/// `fee_rate` is `r_h`.
 #[allow(clippy::too_many_arguments)]
 async fn broadcast_bitcoin_signature<C, DB>(
     broadcaster: &Broadcaster<C>,
@@ -737,6 +783,7 @@ async fn broadcast_bitcoin_signature<C, DB>(
     chain_id: ChainID,
     slash_signatures: Vec<ipc_api::eots::SlashPreSignature>,
     parent_finalities: (u64, Option<u64>),
+    fee_rate: u32,
 ) -> anyhow::Result<()>
 where
     C: Client + Clone + Send + Sync + 'static,
@@ -749,6 +796,7 @@ where
             slash_signatures,
             parent_finalities.0,
             parent_finalities.1,
+            fee_rate,
         )
         .await?;
     tracing::trace!(
@@ -772,7 +820,9 @@ where
     Ok(())
 }
 
-/// As a validator, sign the checkpoint and broadcast a transaction to add our signature to the ledger.
+/// As a validator, sign the checkpoint and broadcast a transaction to add our signature to the
+/// ledger, with the fee estimate in sat/vB.
+#[allow(clippy::too_many_arguments)]
 pub async fn broadcast_signature<C, DB>(
     broadcaster: &Broadcaster<C>,
     gateway: &GatewayCaller<DB>,
@@ -781,13 +831,20 @@ pub async fn broadcast_signature<C, DB>(
     validator: &Validator<Power>,
     secret_key: &SecretKey,
     chain_id: ChainID,
+    fee_estimate: u32,
 ) -> anyhow::Result<()>
 where
     C: Client + Clone + Send + Sync + 'static,
     DB: Blockstore + Send + Sync + Clone + 'static,
 {
     let calldata = gateway
-        .add_checkpoint_signature_calldata(checkpoint, &power_table.0, validator, secret_key)
+        .add_checkpoint_signature_calldata(
+            checkpoint,
+            &power_table.0,
+            validator,
+            secret_key,
+            fee_estimate,
+        )
         .context("failed to produce checkpoint signature calldata")?;
 
     let tx_hash = broadcaster
@@ -1280,5 +1337,14 @@ mod tests {
         assert_eq!(heights(150, 301), vec![200, 300]);
         assert!(heights(300, 301).is_empty());
         assert_eq!(heights(100, 300), vec![200]);
+    }
+
+    /// `(rate, recorded at)` of a checkpoint and the subnet final height 100.
+    #[test]
+    fn bitcoin_signatures_wait_until_the_subnet_block_that_records_the_fee_rate_is_final() {
+        assert_eq!(super::fee_rate_to_sign(0, 0, 100), None);
+        assert_eq!(super::fee_rate_to_sign(7, 101, 100), None);
+        assert_eq!(super::fee_rate_to_sign(7, 100, 100), Some(7));
+        assert_eq!(super::fee_rate_to_sign(7, 30, 100), Some(7));
     }
 }

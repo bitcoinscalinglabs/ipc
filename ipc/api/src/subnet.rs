@@ -118,6 +118,16 @@ pub struct BtcConstructParams {
     pub kill_vote_period: u64,
     /// Epochs a subnet marked to be killed stays operational
     pub kill_delay_period: u64,
+    pub fee: BtcFee,
+}
+
+/// The sender's fee rate and confirmation of a high fee for a Bitcoin transaction paid by the
+/// wallet or an exit transaction.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BtcFee {
+    /// In sat/vB; `None` leaves the fee rate to the provider
+    pub fee_rate: Option<u64>,
+    pub confirm: bool,
 }
 
 // Used by functions join_subnet(), stake(), unstake().
@@ -145,6 +155,7 @@ pub struct BtcJoinParams {
     pub epochs: Option<u32>,
     /// `(start, count)` of subnet heights the EOTS nonce commitment covers.
     pub eots_nonces: Option<(u64, u32)>,
+    pub fee: BtcFee,
 }
 
 /// Consensus types supported by hierarchical consensus
@@ -192,6 +203,7 @@ pub struct BtcFundParams {
     pub dst_address: Address,
     /// The amount to fund
     pub amount: TokenAmount,
+    pub fee: BtcFee,
 }
 
 pub enum KillSubnetParams {

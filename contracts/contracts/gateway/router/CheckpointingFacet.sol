@@ -6,11 +6,11 @@ import {BottomUpCheckpoint, BottomUpMsgBatch} from "../../structs/CrossNet.sol";
 import {LibGateway} from "../../lib/LibGateway.sol";
 import {LibQuorum} from "../../lib/LibQuorum.sol";
 import {Subnet} from "../../structs/Subnet.sol";
-import {BitcoinCheckpoint, SlashPreSignature, SlashOutput, CarriedSlashOutput, MAX_SLASH_PRE_SIGNATURE_BYTES, MAX_SLASH_PRE_SIGNATURES_PER_OUTPUT} from "../../structs/Bitcoin.sol";
+import {BitcoinCheckpoint, SlashPreSignature, SlashOutput, CarriedSlashOutput, CheckpointFeeRate, MAX_SLASH_PRE_SIGNATURE_BYTES, MAX_SLASH_PRE_SIGNATURES_PER_OUTPUT} from "../../structs/Bitcoin.sol";
 import {QuorumObjKind} from "../../structs/Quorum.sol";
 import {Address} from "@openzeppelin/contracts/utils/Address.sol";
 
-import {InvalidBatchSource, NotEnoughBalance, MaxMsgsPerBatchExceeded, InvalidCheckpointSource, CheckpointAlreadyExists, NotAuthorized, SignatureReplay, InvalidSignature, InvalidSignatureLength} from "../../errors/IPCErrors.sol";
+import {InvalidBatchSource, NotEnoughBalance, MaxMsgsPerBatchExceeded, InvalidCheckpointSource, CheckpointAlreadyExists, NotAuthorized, SignatureReplay, InvalidSignature, InvalidSignatureLength, ZeroFeeEstimate} from "../../errors/IPCErrors.sol";
 import {NotRegisteredSubnet, SubnetNotActive, SubnetNotFound, InvalidSubnet, CheckpointNotCreated} from "../../errors/IPCErrors.sol";
 import {BatchNotCreated, InvalidBatchEpoch, BatchAlreadyExists, NotEnoughSubnetCircSupply, InvalidCheckpointEpoch} from "../../errors/IPCErrors.sol";
 
@@ -53,7 +53,8 @@ contract CheckpointingFacet is GatewayActorModifiers {
         execBottomUpMsgs(checkpoint.msgs, subnet);
     }
 
-    /// @notice creates a new bottom-up checkpoint
+    /// @notice creates a new bottom-up checkpoint and records the fee rate `r_h` from the fee estimates of the
+    /// greatest checkpoint height whose fee estimates count, also for the earlier checkpoints without one
     /// @param checkpoint - a bottom-up checkpoint
     /// @param membershipRootHash - a root hash of the Merkle tree built from the validator public keys and their weight
     /// @param membershipWeight - the total weight of the membership
@@ -78,6 +79,20 @@ contract CheckpointingFacet is GatewayActorModifiers {
         });
 
         LibGateway.storeBottomUpCheckpoint(checkpoint);
+
+        s.checkpointTotalPower[checkpoint.blockHeight] = membershipWeight;
+        s.checkpointsWithoutFeeRate.push(checkpoint.blockHeight);
+        if (s.feeEstimatesHeight != 0) {
+            CheckpointFeeRate memory feeRate = CheckpointFeeRate({
+                rate: feeEstimatesMedian(s.feeEstimatesHeight),
+                recordedAt: checkpoint.blockHeight
+            });
+            uint256[] storage heights = s.checkpointsWithoutFeeRate;
+            for (uint256 i = 0; i < heights.length; i++) {
+                s.checkpointFeeRates[heights[i]] = feeRate;
+            }
+            delete s.checkpointsWithoutFeeRate;
+        }
 
         emit ActivityRollupRecorded(uint64(checkpoint.blockHeight), activity);
     }
@@ -117,12 +132,17 @@ contract CheckpointingFacet is GatewayActorModifiers {
     /// @param membershipProof - a Merkle proof that the validator was in the membership at height `height` with weight `weight`
     /// @param weight - the weight of the validator
     /// @param signature - the signature of the checkpoint
+    /// @param feeEstimate - the signer's fee estimate in sat/vB, accepted only from the signer
     function addCheckpointSignature(
         uint256 height,
         bytes32[] memory membershipProof,
         uint256 weight,
-        bytes memory signature
+        bytes memory signature,
+        uint32 feeEstimate
     ) external {
+        if (feeEstimate == 0) {
+            revert ZeroFeeEstimate();
+        }
         // check if the checkpoint was already pruned before getting checkpoint
         // and triggering the signature
         LibQuorum.isHeightAlreadyProcessed(s.checkpointQuorumMap, height);
@@ -132,13 +152,52 @@ contract CheckpointingFacet is GatewayActorModifiers {
         if (!exists) {
             revert CheckpointNotCreated();
         }
-        LibQuorum.addQuorumSignature({
+        address signatory = LibQuorum.addQuorumSignature({
             self: s.checkpointQuorumMap,
             height: height,
             membershipProof: membershipProof,
             weight: weight,
             signature: signature
         });
+        if (signatory != msg.sender) {
+            revert NotAuthorized(msg.sender);
+        }
+        s.feeEstimates[height][signatory] = feeEstimate;
+
+        // The fee estimates count once their power is more than two thirds of the total power.
+        uint256 power = s.checkpointQuorumMap.quorumInfo[height].currentWeight;
+        if (3 * power > 2 * s.checkpointTotalPower[height] && height > s.feeEstimatesHeight) {
+            s.feeEstimatesHeight = height;
+        }
+    }
+
+    /// @notice The smallest fee estimate of checkpoint `height` such that the fee estimates at most it hold at
+    /// least half of the power of all its fee estimates.
+    function feeEstimatesMedian(uint256 height) internal view returns (uint32) {
+        address[] memory signers = s.checkpointQuorumMap.quorumSignatureSenders[height].values();
+        uint32[] memory estimates = new uint32[](signers.length);
+        uint256[] memory weights = new uint256[](signers.length);
+        uint256 total;
+        // Insertion sort by fee estimate.
+        for (uint256 i = 0; i < signers.length; i++) {
+            uint32 estimate = s.feeEstimates[height][signers[i]];
+            uint256 weight = s.checkpointQuorumMap.quorumSignerWeights[height][signers[i]];
+            uint256 j = i;
+            for (; j > 0 && estimates[j - 1] > estimate; j--) {
+                estimates[j] = estimates[j - 1];
+                weights[j] = weights[j - 1];
+            }
+            estimates[j] = estimate;
+            weights[j] = weight;
+            total += weight;
+        }
+        uint256 below;
+        for (uint256 i = 0; ; i++) {
+            below += weights[i];
+            if (2 * below >= total) {
+                return estimates[i];
+            }
+        }
     }
 
     function addBitcoinCheckpointSignature(

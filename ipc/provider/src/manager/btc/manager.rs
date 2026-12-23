@@ -21,7 +21,7 @@ use ipc_api::subnet::{
     Asset, AssetKind, BtcConstructParams, BtcFundParams, BtcKillSubnetParams, ConstructParams,
     FundParams, KillSubnetParams, PermissionMode, PreFundParams, RewardParams,
 };
-use ipc_api::subnet::{BtcJoinParams, JoinParams};
+use ipc_api::subnet::{BtcFee, BtcJoinParams, JoinParams};
 use ipc_api::validator::Validator;
 use ipc_api::{ethers_address_to_fil_address, token_amount_from_satoshi, token_amount_to_satoshi};
 use reqwest::Client;
@@ -58,6 +58,28 @@ use num_traits::Zero;
 const MONITOR_BEHIND: i64 = -32004;
 /// The provider's answer while the signatures of an input are below its threshold.
 const SIGNATURES_MISSING: i64 = -32005;
+/// The provider's answer to a transaction whose fee needs the sender's confirmation
+const HIGH_FEE: i64 = -32006;
+
+/// A transaction refused for a high fee: the provider's error, with the fee rate it gives.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct HighFee {
+    /// In sat/vB
+    pub fee_rate: u64,
+    pub message: String,
+}
+
+/// Adds the sender's fee rate and confirmation of a high fee to `request`.
+fn with_fee(mut request: Value, fee: BtcFee) -> Value {
+    if let Some(fee_rate) = fee.fee_rate {
+        request["fee_rate"] = json!(fee_rate);
+    }
+    if fee.confirm {
+        request["confirm"] = json!(true);
+    }
+    request
+}
 /// Methods that send a Bitcoin transaction, requested again while the answer is `MONITOR_BEHIND`
 const RETRIED_METHODS: [&str; 7] = [
     "createsubnet",
@@ -133,7 +155,7 @@ impl BtcSubnetManager {
 
     /// Calls a JSON-RPC method and returns its `result`, or the error. A transaction that the
     /// provider refuses while its monitor has not processed the Bitcoin block at
-    /// `tip − CONFIRMATIONS` is requested again once a second, for at most 30 seconds.
+    /// `tip − CONFIRMATIONS − 1` is requested again once a second, for at most 30 seconds.
     async fn rpc_call(&self, method: &str, params: Value) -> Result<Value> {
         let body = json!({
             "jsonrpc": "2.0",
@@ -173,9 +195,13 @@ impl BtcSubnetManager {
                 .get("data")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            return Err(anyhow!(
-                "JSON-RPC error: code={code}, message={message}, details={details}"
-            ));
+            let message =
+                format!("JSON-RPC error: code={code}, message={message}, details={details}");
+            let fee_rate = err_obj.pointer("/data/fee_rate").and_then(Value::as_u64);
+            return match (code, fee_rate) {
+                (HIGH_FEE, Some(fee_rate)) => Err(HighFee { fee_rate, message }.into()),
+                _ => Err(anyhow!(message)),
+            };
         }
         data.get("result")
             .cloned()
@@ -325,6 +351,14 @@ impl BtcSubnetManager {
 
     /// `getunslashableoutputs`: the accepted collateral UTXOs and unbonding outputs that are
     /// unspent and not slashable yet.
+    /// The validator's fee estimate in sat/vB, sent with its checkpoint signatures.
+    pub async fn fee_estimate(&self) -> Result<u64> {
+        let result = self.rpc_call("getfeeestimate", json!({})).await?;
+        result
+            .as_u64()
+            .ok_or_else(|| anyhow!("getfeeestimate: not a whole number: {result}"))
+    }
+
     pub async fn get_unslashable_outputs(
         &self,
         subnet_id: &SubnetID,
@@ -469,7 +503,7 @@ impl SubnetManager for BtcSubnetManager {
         let result = self
             .rpc_call(
                 "createsubnet",
-                json!({
+                with_fee(json!({
                     "min_validator_stake":     token_amount_to_satoshi(params.min_validator_stake)?,
                     "power_unit_exponent":     params.power_unit_exponent,
                     "min_validators":          params.min_validators,
@@ -483,7 +517,7 @@ impl SubnetManager for BtcSubnetManager {
                     "min_deposit":             token_amount_to_satoshi(params.min_deposit)?,
                     "kill_vote_period":        params.kill_vote_period,
                     "kill_delay_period":       params.kill_delay_period,
-                }),
+                }), params.fee),
             )
             .await?;
 
@@ -527,7 +561,9 @@ impl SubnetManager for BtcSubnetManager {
         }
         tracing::trace!("Request params: {request:?}");
 
-        let result = self.rpc_call("joinsubnet", request).await?;
+        let result = self
+            .rpc_call("joinsubnet", with_fee(request, params.fee))
+            .await?;
         let tx_id = result
             .get("join_txid")
             .and_then(Value::as_str)
@@ -562,11 +598,14 @@ impl SubnetManager for BtcSubnetManager {
         tracing::info!("staking subnet on btc with params: {params:?}");
         self.rpc_call(
             "stakecollateral",
-            json!({
-                "subnet_id":     params.subnet_id.to_string(),
-                "amount":        token_amount_to_satoshi(params.collateral)?,
-                "pubkey":        params.public_key,
-            }),
+            with_fee(
+                json!({
+                    "subnet_id":     params.subnet_id.to_string(),
+                    "amount":        token_amount_to_satoshi(params.collateral)?,
+                    "pubkey":        params.public_key,
+                }),
+                params.fee,
+            ),
         )
         .await?;
 
@@ -599,13 +638,12 @@ impl SubnetManager for BtcSubnetManager {
         Ok(())
     }
 
-    async fn unstake_ue(&self, subnet: SubnetID) -> Result<ExitTransaction> {
+    async fn unstake_ue(&self, subnet: SubnetID, fee: BtcFee) -> Result<ExitTransaction> {
         tracing::info!("unstake-ue on btc for subnet {subnet}");
 
         // The exit transaction of this validator's collateral UTXOs
-        let result = self
-            .rpc_call("unstakeue", json!({ "subnet_id": subnet.to_string() }))
-            .await?;
+        let request = with_fee(json!({ "subnet_id": subnet.to_string() }), fee);
+        let result = self.rpc_call("unstakeue", request).await?;
         let txid = result
             .get("txid")
             .and_then(Value::as_str)
@@ -727,7 +765,8 @@ impl SubnetManager for BtcSubnetManager {
         });
         tracing::trace!("Request params: {request:?}");
 
-        self.rpc_call("fundsubnet", request).await?;
+        self.rpc_call("fundsubnet", with_fee(request, params.fee))
+            .await?;
 
         let current_height = self.chain_head_height().await?;
         Ok(current_height)
@@ -1186,6 +1225,7 @@ impl SubnetManager for BtcSubnetManager {
         slash_signatures: Vec<ipc_api::eots::SlashPreSignature>,
         parent_finality: u64,
         previous_parent_finality: Option<u64>,
+        fee_rate: u32,
     ) -> Result<BitcoinCheckpointSignature> {
         tracing::debug!("Creating bitcoin signatures for checkpoint: {checkpoint:?}");
 
@@ -1199,6 +1239,7 @@ impl SubnetManager for BtcSubnetManager {
                 slash_signatures,
                 parent_finality,
                 previous_parent_finality,
+                fee_rate,
             )?,
         });
 
@@ -1609,13 +1650,14 @@ fn eth_address_of_x_only_key(key: &[u8]) -> Result<EthAddress> {
 }
 
 /// The params of the `gencheckpointpsbt` request for the checkpoint, with the slash pre-signatures
-/// it carries: per output, its posted signatures in posting order.
+/// it carries: per output, its posted signatures in posting order. `fee_rate` is `r_h` in sat/vB.
 fn gen_checkpoint_psbt_params(
     subnet_id: &SubnetID,
     checkpoint: BottomUpCheckpoint,
     slash_signatures: Vec<ipc_api::eots::SlashPreSignature>,
     parent_finality: u64,
     previous_parent_finality: Option<u64>,
+    fee_rate: u32,
 ) -> Result<Value> {
     // One entry per output with its posted signatures, in posting order
     let mut entries: std::collections::BTreeMap<(String, u32), Vec<String>> =
@@ -1734,6 +1776,7 @@ fn gen_checkpoint_psbt_params(
         "slash_pre_signatures": slash_entries,
         "parent_finality_height": parent_finality,
         "previous_parent_finality_height": previous_parent_finality,
+        "fee_rate":             fee_rate,
     }))
 }
 
@@ -2642,6 +2685,7 @@ pub(crate) mod tests {
             slash_signatures,
             1090,
             Some(1089),
+            2,
         )
         .unwrap();
         assert_eq!(params["slash_pre_signature_count"], 3);
@@ -2697,7 +2741,7 @@ pub(crate) mod tests {
             transfer(&test_subnet_id(), &eam, 4),
         ];
         let params =
-            gen_checkpoint_psbt_params(&test_subnet_id(), checkpoint, vec![], 1090, Some(1089))
+            gen_checkpoint_psbt_params(&test_subnet_id(), checkpoint, vec![], 1090, Some(1089), 2)
                 .unwrap();
 
         assert_eq!(
@@ -2726,7 +2770,7 @@ pub(crate) mod tests {
             transfer(&test_subnet_id(), &Address::new_id(10), 1),
         ];
         let params =
-            gen_checkpoint_psbt_params(&test_subnet_id(), checkpoint, vec![], 1090, Some(1089))
+            gen_checkpoint_psbt_params(&test_subnet_id(), checkpoint, vec![], 1090, Some(1089), 2)
                 .unwrap();
         assert_eq!(params["checkpoint_height"], 30);
         assert_eq!(params["checkpoint_hash"], hex::encode([1; 32]));
@@ -2777,7 +2821,8 @@ pub(crate) mod tests {
                 envelope(kind, &subnet, &recipient, valid, 3),
                 transfer(&SubnetID::new_root(4), &btc, 4),
             ];
-            let result = gen_checkpoint_psbt_params(&subnet, checkpoint, vec![], 1090, Some(1089));
+            let result =
+                gen_checkpoint_psbt_params(&subnet, checkpoint, vec![], 1090, Some(1089), 2);
             assert!(result.is_ok(), "{field}: {result:?}");
             let params = result.unwrap();
             assert_eq!(params[field].as_array().unwrap().len(), 2, "{field}");
@@ -2804,6 +2849,7 @@ pub(crate) mod tests {
                 vec![],
                 p_h,
                 previous,
+                2,
             )
             .unwrap();
             assert_eq!(params["parent_finality_height"], p_h);
@@ -3040,6 +3086,7 @@ pub(crate) mod tests {
             backup_address: "bcrt1q".to_string(),
             epochs: Some(2),
             eots_nonces: None,
+            fee: BtcFee::default(),
         };
         let (manager_exit, exits) = provider_mock(2, exit_answer());
         let (manager_fund, deposits) = provider_mock(
@@ -3050,10 +3097,11 @@ pub(crate) mod tests {
             subnet_id: test_subnet_id(),
             dst_address: Address::new_delegated(10, &[7u8; 20]).unwrap(),
             amount: TokenAmount::from_whole(1),
+            fee: BtcFee::default(),
         };
         let (joined, exited, funded) = tokio::join!(
             manager.join_subnet(JoinParams::Btc(join)),
-            manager_exit.unstake_ue(test_subnet_id()),
+            manager_exit.unstake_ue(test_subnet_id(), BtcFee::default()),
             manager_fund.fund(FundParams::Btc(deposit)),
         );
         assert_eq!(joined.unwrap(), 7);
@@ -3077,7 +3125,9 @@ pub(crate) mod tests {
         let start = tokio::time::Instant::now();
         let outcomes = futures_util::future::join_all(cases.map(|(behind, delay)| async move {
             let (manager, requests) = slow_provider_mock(behind, exit_answer(), delay);
-            let result = manager.unstake_ue(test_subnet_id()).await;
+            let result = manager
+                .unstake_ue(test_subnet_id(), BtcFee::default())
+                .await;
             (behind, delay, result, start.elapsed(), requests)
         }))
         .await;
@@ -3121,7 +3171,10 @@ pub(crate) mod tests {
             0,
             json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": "refused"}}),
         );
-        let error = manager.unstake_ue(test_subnet_id()).await.unwrap_err();
+        let error = manager
+            .unstake_ue(test_subnet_id(), BtcFee::default())
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("code=-32602"), "{error}");
         assert_eq!(calls(&exits), 1);
 
@@ -3136,5 +3189,129 @@ pub(crate) mod tests {
             assert!(error.to_string().contains("code=-32004"), "{error}");
             assert_eq!(calls(&queries), 1, "{method}");
         }
+    }
+
+    #[tokio::test]
+    async fn transactions_carry_the_fee_rate_and_the_confirmation_when_given() {
+        let answer = json!({"jsonrpc": "2.0", "id": 1, "result": {
+            "subnet_id": test_subnet_id().to_string(),
+            "join_txid": "ab",
+            "txid": "ab",
+            "amount": 5,
+            "address": "bcrt1q",
+        }});
+        for fee in [
+            BtcFee::default(),
+            BtcFee {
+                fee_rate: Some(5),
+                confirm: true,
+            },
+        ] {
+            let (manager, requests) = provider_mock(0, answer.clone());
+            let construct = BtcConstructParams {
+                parent: SubnetID::new(4, vec![]),
+                min_validator_stake: TokenAmount::from_whole(1),
+                power_unit_exponent: 0,
+                min_validators: 1,
+                bottomup_check_period: 10,
+                active_validators_limit: 10,
+                min_cross_msg_fee: TokenAmount::zero(),
+                validator_whitelist: vec![],
+                epoch_length: 10,
+                min_timeout: 1,
+                max_timeout: 10,
+                min_deposit: TokenAmount::zero(),
+                kill_vote_period: 10,
+                kill_delay_period: 1,
+                fee,
+            };
+            let join = |epochs| BtcJoinParams {
+                subnet_id: test_subnet_id(),
+                public_key: "02".repeat(32),
+                collateral: TokenAmount::from_whole(1),
+                ip: "192.0.2.1:8080".to_string(),
+                backup_address: "bcrt1q".to_string(),
+                epochs,
+                eots_nonces: None,
+                fee,
+            };
+            let deposit = BtcFundParams {
+                subnet_id: test_subnet_id(),
+                dst_address: Address::new_delegated(10, &[7u8; 20]).unwrap(),
+                amount: TokenAmount::from_whole(1),
+                fee,
+            };
+            manager
+                .create_subnet(None, ConstructParams::Btc(construct))
+                .await
+                .unwrap();
+            manager
+                .join_subnet(JoinParams::Btc(join(None)))
+                .await
+                .unwrap();
+            manager
+                .join_subnet(JoinParams::Btc(join(Some(2))))
+                .await
+                .unwrap();
+            manager.stake(JoinParams::Btc(join(None))).await.unwrap();
+            manager.fund(FundParams::Btc(deposit)).await.unwrap();
+            manager.unstake_ue(test_subnet_id(), fee).await.unwrap();
+
+            assert_eq!(calls(&requests), 6);
+            for (_, request) in requests.lock().unwrap().iter() {
+                let params = &request["params"];
+                let method = &request["method"];
+                assert_eq!(
+                    params.get("fee_rate"),
+                    fee.fee_rate.map(|r| json!(r)).as_ref(),
+                    "{method}"
+                );
+                assert_eq!(
+                    params.get("confirm"),
+                    fee.confirm.then_some(json!(true)).as_ref(),
+                    "{method}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_high_fee_gives_the_fee_rate_of_the_error() {
+        let (manager, requests) = provider_mock(
+            0,
+            json!({"jsonrpc": "2.0", "id": 1, "error": {
+                "code": -32006,
+                "message": "high fee: 0.00024 BTC at 120 sat/vB, fee rate above 100 sat/vB",
+                "data": {"fee": 24000, "fee_rate": 120, "condition": "fee rate above 100 sat/vB"},
+            }}),
+        );
+        let error = manager
+            .unstake_ue(test_subnet_id(), BtcFee::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.downcast_ref::<HighFee>().unwrap().fee_rate, 120);
+        assert!(
+            error.to_string().contains(
+                "JSON-RPC error: code=-32006, message=high fee: 0.00024 BTC at 120 sat/vB"
+            ),
+            "{error}"
+        );
+        assert_eq!(calls(&requests), 1);
+    }
+
+    #[test]
+    fn gen_checkpoint_psbt_params_hold_the_fee_rate() {
+        let params =
+            gen_checkpoint_psbt_params(&test_subnet_id(), checkpoint_at_30(0), vec![], 7, None, 9)
+                .unwrap();
+        assert_eq!(params["fee_rate"], 9);
+    }
+
+    #[tokio::test]
+    async fn the_fee_estimate_is_the_provider_answer() {
+        let (manager, requests) =
+            provider_mock(0, json!({"jsonrpc": "2.0", "id": 1, "result": 12}));
+        assert_eq!(manager.fee_estimate().await.unwrap(), 12);
+        assert_eq!(requests.lock().unwrap()[0].1["method"], "getfeeestimate");
     }
 }

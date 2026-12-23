@@ -14,7 +14,7 @@ import {IDiamondCut} from "../../contracts/interfaces/IDiamondCut.sol";
 import {QuorumInfo} from "../../contracts/structs/Quorum.sol";
 import {IpcEnvelope, CallMsg, BottomUpMsgBatch, BottomUpCheckpoint, ParentFinality} from "../../contracts/structs/CrossNet.sol";
 import {FvmAddress} from "../../contracts/structs/FvmAddress.sol";
-import {SlashPreSignature} from "../../contracts/structs/Bitcoin.sol";
+import {SlashPreSignature, CheckpointFeeRate} from "../../contracts/structs/Bitcoin.sol";
 import {SubnetID, Subnet, IPCAddress, Validator, StakingChange, StakingChangeRequest, Asset, StakingOperation} from "../../contracts/structs/Subnet.sol";
 import {SubnetIDHelper} from "../../contracts/lib/SubnetIDHelper.sol";
 import {FvmAddressHelper} from "../../contracts/lib/FvmAddressHelper.sol";
@@ -1557,7 +1557,8 @@ contract GatewayActorDiamondTest is Test, IntegrationTestBase, SubnetWithNativeT
                 checkpoint.blockHeight,
                 membershipProofs[i],
                 weights[i],
-                signature
+                signature,
+                10
             );
             vm.stopPrank();
         }
@@ -1621,7 +1622,8 @@ contract GatewayActorDiamondTest is Test, IntegrationTestBase, SubnetWithNativeT
                 checkpoint.blockHeight,
                 membershipProofs[i],
                 weights[i],
-                signature
+                signature,
+                10
             );
             vm.stopPrank();
         }
@@ -1640,7 +1642,8 @@ contract GatewayActorDiamondTest is Test, IntegrationTestBase, SubnetWithNativeT
             checkpoint.blockHeight,
             membershipProofs[2],
             weights[2],
-            signature
+            signature,
+            10
         );
         vm.stopPrank();
 
@@ -1660,7 +1663,8 @@ contract GatewayActorDiamondTest is Test, IntegrationTestBase, SubnetWithNativeT
             checkpoint.blockHeight,
             membershipProofs[3],
             weights[3],
-            signature
+            signature,
+            10
         );
         vm.stopPrank();
     }
@@ -1702,7 +1706,7 @@ contract GatewayActorDiamondTest is Test, IntegrationTestBase, SubnetWithNativeT
         uint256 h = gatewayDiamond.getter().bottomUpCheckPeriod();
         vm.startPrank(vm.addr(privKeys[1]));
         vm.expectRevert(abi.encodeWithSelector(NotAuthorized.selector, vm.addr(privKeys[0])));
-        gatewayDiamond.checkpointer().addCheckpointSignature(h, membershipProofs[2], weights[2], signature);
+        gatewayDiamond.checkpointer().addCheckpointSignature(h, membershipProofs[2], weights[2], signature, 10);
         vm.stopPrank();
     }
 
@@ -1745,14 +1749,14 @@ contract GatewayActorDiamondTest is Test, IntegrationTestBase, SubnetWithNativeT
 
         // send incorrect signature
         vm.expectRevert(InvalidSignature.selector);
-        gatewayDiamond.checkpointer().addCheckpointSignature(h, membershipProofs[0], weights[0], new bytes(0));
+        gatewayDiamond.checkpointer().addCheckpointSignature(h, membershipProofs[0], weights[0], new bytes(0), 10);
 
         // send correct signature
-        gatewayDiamond.checkpointer().addCheckpointSignature(h, membershipProofs[0], weights[0], signature);
+        gatewayDiamond.checkpointer().addCheckpointSignature(h, membershipProofs[0], weights[0], signature, 10);
 
         // replay the previous signature
         vm.expectRevert(SignatureReplay.selector);
-        gatewayDiamond.checkpointer().addCheckpointSignature(h, membershipProofs[0], weights[0], signature);
+        gatewayDiamond.checkpointer().addCheckpointSignature(h, membershipProofs[0], weights[0], signature, 10);
 
         vm.stopPrank();
     }
@@ -1795,13 +1799,202 @@ contract GatewayActorDiamondTest is Test, IntegrationTestBase, SubnetWithNativeT
 
         // send correct signature for incorrect height
         vm.expectRevert(QuorumAlreadyProcessed.selector);
-        gatewayDiamond.checkpointer().addCheckpointSignature(0, membershipProofs[0], weights[0], signature);
+        gatewayDiamond.checkpointer().addCheckpointSignature(0, membershipProofs[0], weights[0], signature, 10);
 
         // send correct signature for incorrect height
         vm.expectRevert(CheckpointNotCreated.selector);
-        gatewayDiamond.checkpointer().addCheckpointSignature(100, membershipProofs[0], weights[0], signature);
+        gatewayDiamond.checkpointer().addCheckpointSignature(100, membershipProofs[0], weights[0], signature, 10);
 
         vm.stopPrank();
+    }
+
+    function feeCheckpoint(uint256 height) internal view returns (BottomUpCheckpoint memory) {
+        return
+            BottomUpCheckpoint({
+                subnetID: gatewayDiamond.getter().getNetworkName(),
+                blockHeight: height,
+                blockHash: keccak256(abi.encode(height)),
+                nextConfigurationNumber: 1,
+                slashPreSignatureCount: 0,
+                msgs: new IpcEnvelope[](0),
+                activity: ActivityHelper.newCompressedActivityRollup(1, 3, bytes32(uint256(0)))
+            });
+    }
+
+    /// Validator keys 100, 200, ... with `weights`.
+    function feeValidators(
+        uint256[] memory weights
+    ) internal returns (uint256[] memory keys, bytes32 root, bytes32[][] memory proofs) {
+        keys = new uint256[](weights.length);
+        address[] memory addrs = new address[](weights.length);
+        for (uint256 i = 0; i < weights.length; i++) {
+            keys[i] = 100 * (i + 1);
+            addrs[i] = vm.addr(keys[i]);
+        }
+        (root, proofs) = MerkleTreeHelper.createMerkleProofsForValidators(addrs, weights);
+    }
+
+    function createFeeCheckpoint(uint256 height, bytes32 root, uint256 totalPower) internal {
+        BottomUpCheckpoint memory checkpoint = feeCheckpoint(height);
+        vm.prank(FilAddress.SYSTEM_ACTOR);
+        gatewayDiamond.checkpointer().createBottomUpCheckpoint(
+            checkpoint,
+            root,
+            totalPower,
+            ActivityHelper.dummyActivityRollup()
+        );
+    }
+
+    function signFeeCheckpoint(
+        uint256 height,
+        uint256 key,
+        bytes32[] memory proof,
+        uint256 weight,
+        uint32 estimate
+    ) internal {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, keccak256(abi.encode(feeCheckpoint(height))));
+        vm.prank(vm.addr(key));
+        gatewayDiamond.checkpointer().addCheckpointSignature(
+            height,
+            proof,
+            weight,
+            abi.encodePacked(r, s, v),
+            estimate
+        );
+    }
+
+    /// The rate that the checkpoint at `height + period` gets when every validator signs the checkpoint at
+    /// `height`, in the order given. `extra` validators of weight 1 are in the configuration and do not sign.
+    function feeRateFrom(
+        uint256 height,
+        uint32[] memory estimates,
+        uint256[] memory weights,
+        uint256 extra
+    ) internal returns (uint32) {
+        uint256[] memory all = new uint256[](weights.length + extra);
+        uint256 totalPower;
+        for (uint256 i = 0; i < weights.length; i++) {
+            all[i] = weights[i];
+            totalPower += weights[i];
+        }
+        for (uint256 i = weights.length; i < all.length; i++) {
+            all[i] = 1;
+        }
+        (uint256[] memory keys, bytes32 root, bytes32[][] memory proofs) = feeValidators(all);
+        createFeeCheckpoint(height, root, totalPower);
+        for (uint256 i = 0; i < weights.length; i++) {
+            signFeeCheckpoint(height, keys[i], proofs[i], weights[i], estimates[i]);
+        }
+        uint256 next = height + gatewayDiamond.getter().bottomUpCheckPeriod();
+        createFeeCheckpoint(next, root, totalPower);
+        CheckpointFeeRate memory rate = gatewayDiamond.getter().getCheckpointFeeRate(next);
+        require(rate.recordedAt == next, "recorded at the next checkpoint height");
+        return rate.rate;
+    }
+
+    function pair(uint32 a, uint32 b) internal pure returns (uint32[] memory values) {
+        values = new uint32[](2);
+        values[0] = a;
+        values[1] = b;
+    }
+
+    function triple(uint32 a, uint32 b, uint32 c) internal pure returns (uint32[] memory values) {
+        values = new uint32[](3);
+        values[0] = a;
+        values[1] = b;
+        values[2] = c;
+    }
+
+    function weightsOf(uint32[] memory values) internal pure returns (uint256[] memory weights) {
+        weights = new uint256[](values.length);
+        for (uint256 i = 0; i < values.length; i++) {
+            weights[i] = values[i];
+        }
+    }
+
+    function testGatewayDiamond_feeRate_lowerWeightedMedian() public {
+        uint256 p = gatewayDiamond.getter().bottomUpCheckPeriod();
+        require(feeRateFrom(p, triple(5, 10, 20), weightsOf(triple(1, 1, 1)), 0) == 10, "median of three");
+        require(feeRateFrom(3 * p, triple(20, 5, 10), weightsOf(triple(1, 1, 1)), 0) == 10, "any order");
+        require(feeRateFrom(5 * p, pair(5, 100), weightsOf(pair(3, 1)), 0) == 5, "weighted");
+        require(feeRateFrom(7 * p, pair(100, 5), weightsOf(pair(1, 3)), 0) == 5, "weighted, any order");
+        require(feeRateFrom(9 * p, pair(5, 10), weightsOf(pair(1, 1)), 0) == 5, "tie: the lower");
+        require(feeRateFrom(11 * p, pair(10, 5), weightsOf(pair(1, 1)), 0) == 5, "tie, any order");
+        uint32[] memory single = new uint32[](1);
+        single[0] = 7;
+        uint256[] memory one = new uint256[](1);
+        one[0] = 1;
+        require(feeRateFrom(13 * p, single, one, 1) == 7, "a single estimate");
+    }
+
+    function testGatewayDiamond_addCheckpointSignature_refusesZeroFeeEstimateAndOtherSender() public {
+        uint256 p = gatewayDiamond.getter().bottomUpCheckPeriod();
+        (uint256[] memory keys, bytes32 root, bytes32[][] memory proofs) = feeValidators(weightsOf(pair(1, 1)));
+        createFeeCheckpoint(p, root, 2);
+
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(keys[0], keccak256(abi.encode(feeCheckpoint(p))));
+        bytes memory signature = abi.encodePacked(r, s, v);
+
+        vm.prank(vm.addr(keys[0]));
+        vm.expectRevert(ZeroFeeEstimate.selector);
+        gatewayDiamond.checkpointer().addCheckpointSignature(p, proofs[0], 1, signature, 0);
+
+        vm.prank(vm.addr(keys[1]));
+        vm.expectRevert(abi.encodeWithSelector(NotAuthorized.selector, vm.addr(keys[1])));
+        gatewayDiamond.checkpointer().addCheckpointSignature(p, proofs[0], 1, signature, 5);
+
+        vm.prank(vm.addr(keys[0]));
+        gatewayDiamond.checkpointer().addCheckpointSignature(p, proofs[0], 1, signature, 5);
+    }
+
+    function testGatewayDiamond_feeEstimates_countAboveTwoThirdsOfThePower() public {
+        uint256 p = gatewayDiamond.getter().bottomUpCheckPeriod();
+        // Total power 100.
+        (uint256[] memory keys, bytes32 root, bytes32[][] memory proofs) = feeValidators(weightsOf(triple(66, 1, 33)));
+        createFeeCheckpoint(p, root, 100);
+        signFeeCheckpoint(p, keys[0], proofs[0], 66, 10);
+        createFeeCheckpoint(2 * p, root, 100);
+        require(gatewayDiamond.getter().getCheckpointFeeRate(2 * p).rate == 0, "66 of 100 do not count");
+
+        signFeeCheckpoint(p, keys[1], proofs[1], 1, 30);
+        createFeeCheckpoint(3 * p, root, 100);
+        for (uint256 h = p; h <= 3 * p; h += p) {
+            CheckpointFeeRate memory rate = gatewayDiamond.getter().getCheckpointFeeRate(h);
+            require(
+                rate.rate == 10 && rate.recordedAt == 3 * p,
+                "67 of 100 count, the earlier checkpoints get the rate"
+            );
+        }
+
+        // The checkpoint of 3p counts, then a later completion of 2p leaves the greatest height at 3p.
+        signFeeCheckpoint(3 * p, keys[0], proofs[0], 66, 40);
+        signFeeCheckpoint(3 * p, keys[1], proofs[1], 1, 40);
+        createFeeCheckpoint(4 * p, root, 100);
+        signFeeCheckpoint(2 * p, keys[0], proofs[0], 66, 7);
+        signFeeCheckpoint(2 * p, keys[1], proofs[1], 1, 7);
+        createFeeCheckpoint(5 * p, root, 100);
+        CheckpointFeeRate memory last = gatewayDiamond.getter().getCheckpointFeeRate(5 * p);
+        require(last.rate == 40 && last.recordedAt == 5 * p, "the greatest counting height");
+        require(gatewayDiamond.getter().getCheckpointFeeRate(3 * p).rate == 10, "a recorded rate stays");
+    }
+
+    function testGatewayDiamond_feeEstimates_doNotCountAtTheQuorum() public {
+        uint256 p = gatewayDiamond.getter().bottomUpCheckPeriod();
+        uint256[] memory weights = new uint256[](4);
+        for (uint256 i = 0; i < 4; i++) {
+            weights[i] = 1;
+        }
+        (uint256[] memory keys, bytes32 root, bytes32[][] memory proofs) = feeValidators(weights);
+        createFeeCheckpoint(p, root, 4);
+        signFeeCheckpoint(p, keys[0], proofs[0], 1, 10);
+        signFeeCheckpoint(p, keys[1], proofs[1], 1, 20);
+        require(gatewayDiamond.getter().getCheckpointInfo(p).reached, "quorum reached");
+        createFeeCheckpoint(2 * p, root, 4);
+        require(gatewayDiamond.getter().getCheckpointFeeRate(2 * p).rate == 0, "2 of 4 do not count");
+
+        signFeeCheckpoint(p, keys[2], proofs[2], 1, 30);
+        createFeeCheckpoint(3 * p, root, 4);
+        require(gatewayDiamond.getter().getCheckpointFeeRate(3 * p).rate == 20, "3 of 4 count");
     }
 
     function testGatewayDiamond_addBitcoinCheckpointSignature_quorum() public {
@@ -1846,7 +2039,8 @@ contract GatewayActorDiamondTest is Test, IntegrationTestBase, SubnetWithNativeT
                 checkpoint.blockHeight,
                 membershipProofs[i],
                 weights[i],
-                signature
+                signature,
+                10
             );
 
             // Add Bitcoin checkpoint signatures
@@ -1928,7 +2122,8 @@ contract GatewayActorDiamondTest is Test, IntegrationTestBase, SubnetWithNativeT
                 checkpoint.blockHeight,
                 membershipProofs[i],
                 weights[i],
-                signature
+                signature,
+                10
             );
             vm.stopPrank();
         }
@@ -2022,7 +2217,8 @@ contract GatewayActorDiamondTest is Test, IntegrationTestBase, SubnetWithNativeT
             checkpoint.blockHeight,
             membershipProofs[0],
             weights[0],
-            signature
+            signature,
+            10
         );
         vm.stopPrank();
 
@@ -2107,7 +2303,8 @@ contract GatewayActorDiamondTest is Test, IntegrationTestBase, SubnetWithNativeT
             checkpoint.blockHeight,
             membershipProofs[0],
             weights[0],
-            signature
+            signature,
+            10
         );
 
         // Add Bitcoin signature
@@ -2174,7 +2371,8 @@ contract GatewayActorDiamondTest is Test, IntegrationTestBase, SubnetWithNativeT
                 checkpoint.blockHeight,
                 membershipProofs[0],
                 weights[0],
-                signature
+                signature,
+                10
             );
 
             // Add Bitcoin checkpoint signature with unique data for each checkpoint
@@ -2581,7 +2779,8 @@ contract GatewayActorDiamondTest is Test, IntegrationTestBase, SubnetWithNativeT
             checkpoint.blockHeight,
             proof,
             weight,
-            abi.encodePacked(r, s, v)
+            abi.encodePacked(r, s, v),
+            10
         );
         if (psbt.length != 0) {
             gatewayDiamond.checkpointer().addBitcoinCheckpointSignature(

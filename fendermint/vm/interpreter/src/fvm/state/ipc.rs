@@ -216,6 +216,19 @@ impl<DB: Blockstore + Clone> GatewayCaller<DB> {
         })
     }
 
+    /// The fee rate `r_h` of the checkpoint at `height` in sat/vB, 0 while it has none, and the
+    /// subnet height that recorded it.
+    pub fn checkpoint_fee_rate(
+        &self,
+        state: &mut FvmExecState<DB>,
+        height: u64,
+    ) -> anyhow::Result<(u32, u64)> {
+        let fee_rate = self
+            .getter
+            .call(state, |c| c.get_checkpoint_fee_rate(et::U256::from(height)))?;
+        Ok((fee_rate.rate, fee_rate.recorded_at.as_u64()))
+    }
+
     /// The power table of the configuration before the current one.
     pub fn last_power_table(
         &self,
@@ -255,7 +268,8 @@ impl<DB: Blockstore + Clone> GatewayCaller<DB> {
         Ok((membership.configuration_number, power_table))
     }
 
-    /// Construct the input parameters for adding a signature to the checkpoint.
+    /// Construct the input parameters for adding a signature to the checkpoint, with the
+    /// validator's fee estimate in sat/vB.
     ///
     /// This will need to be broadcasted as a transaction.
     pub fn add_checkpoint_signature_calldata(
@@ -264,6 +278,7 @@ impl<DB: Blockstore + Clone> GatewayCaller<DB> {
         power_table: &[Validator<Power>],
         validator: &Validator<Power>,
         secret_key: &SecretKey,
+        fee_estimate: u32,
     ) -> anyhow::Result<et::Bytes> {
         debug_assert_eq!(validator.public_key.0, secret_key.public_key());
 
@@ -292,6 +307,7 @@ impl<DB: Blockstore + Clone> GatewayCaller<DB> {
             membership_proof,
             weight,
             signature,
+            fee_estimate,
         );
 
         let calldata = call

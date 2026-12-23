@@ -91,6 +91,7 @@ error MissingActivityCommitment();
 error ValidatorAlreadyClaimed();
 error InvalidActivityProof();
 error NotOwner();
+error ZeroFeeEstimate();
 
 enum InvalidXnetMessageReason {
     Sender,

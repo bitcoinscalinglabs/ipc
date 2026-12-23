@@ -3,6 +3,7 @@ pragma solidity ^0.8.23;
 
 import {BottomUpCheckpoint, BottomUpMsgBatch, IpcEnvelope, ParentFinality} from "../structs/CrossNet.sol";
 import {QuorumInfo} from "../structs/Quorum.sol";
+import {CheckpointFeeRate} from "../structs/Bitcoin.sol";
 import {SubnetID, Subnet} from "../structs/Subnet.sol";
 import {Membership} from "../structs/Subnet.sol";
 import {LibGateway} from "../lib/LibGateway.sol";
@@ -189,6 +190,11 @@ contract GatewayGetterFacet {
     /// @return Quorum information associated with the given checkpoint height.
     function getCheckpointInfo(uint256 h) external view returns (QuorumInfo memory) {
         return s.checkpointQuorumMap.quorumInfo[h];
+    }
+
+    /// @notice The fee rate `r_h` of the checkpoint of height `h` and the subnet height that recorded it.
+    function getCheckpointFeeRate(uint256 h) external view returns (CheckpointFeeRate memory) {
+        return s.checkpointFeeRates[h];
     }
 
     /// @notice Returns the checkpoint current weight corresponding to the block height.
