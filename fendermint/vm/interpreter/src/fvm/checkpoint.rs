@@ -4,7 +4,10 @@
 use super::observe::{
     CheckpointCreated, CheckpointFinalized, CheckpointSigned, CheckpointSignedRole,
 };
-use super::state::ipc::{decode_slash_output, decode_slash_pre_signatures, tokens_to_burn};
+use super::state::ipc::{
+    decode_bitcoin_checkpoint_signatures, decode_slash_output, decode_slash_pre_signatures,
+    tokens_to_burn,
+};
 use super::{
     broadcast::Broadcaster,
     state::{ipc::GatewayCaller, FvmExecState},
@@ -589,6 +592,7 @@ pub async fn broadcast_signatures<C, DB>(
     block_height: u64,
     subnet_id: Option<ipc_api::subnet_id::SubnetID>,
     parent_manager: Option<ipc_provider::manager::BtcSubnetManager>,
+    period: u64,
 ) -> anyhow::Result<()>
 where
     C: Client + Clone + Send + Sync + 'static,
@@ -614,6 +618,7 @@ where
             cp,
             &subnet_id,
             &parent_manager,
+            period,
         )
         .await
         {
@@ -624,6 +629,7 @@ where
 }
 
 /// Submits the signatures of one checkpoint, if this validator was in its power table.
+#[allow(clippy::too_many_arguments)]
 async fn broadcast_checkpoint_signatures<C, DB>(
     client: &C,
     validator_ctx: &ValidatorContext<C>,
@@ -632,6 +638,7 @@ async fn broadcast_checkpoint_signatures<C, DB>(
     cp: CheckpointToSign,
     subnet_id: &Option<ipc_api::subnet_id::SubnetID>,
     parent_manager: &Option<ipc_provider::manager::BtcSubnetManager>,
+    period: u64,
 ) -> anyhow::Result<()>
 where
     C: Client + Clone + Send + Sync + 'static,
@@ -720,6 +727,7 @@ where
             decode_slash_pre_signatures(&data)?,
             (parent_finality, previous_parent_finality),
             fee_rate,
+            period,
         )
         .await
         .context("failed to broadcast bitcoin signature")?;
@@ -772,7 +780,7 @@ fn parent_is_bitcoin(subnet_id: &Option<ipc_api::subnet_id::SubnetID>) -> bool {
 }
 
 /// `parent_finalities` holds `P_h` of the checkpoint and `P_{h'}` of the previous checkpoint,
-/// `fee_rate` is `r_h`.
+/// `fee_rate` is `r_h`, `period` the `bottomup_check_period`.
 #[allow(clippy::too_many_arguments)]
 async fn broadcast_bitcoin_signature<C, DB>(
     broadcaster: &Broadcaster<C>,
@@ -784,11 +792,29 @@ async fn broadcast_bitcoin_signature<C, DB>(
     slash_signatures: Vec<ipc_api::eots::SlashPreSignature>,
     parent_finalities: (u64, Option<u64>),
     fee_rate: u32,
+    period: u64,
 ) -> anyhow::Result<()>
 where
     C: Client + Clone + Send + Sync + 'static,
     DB: Blockstore + Send + Sync + Clone + 'static,
 {
+    // Every earlier checkpoint that the monitor has not recorded at `P_h`, as posted
+    let recorded = parent_manager
+        .checkpoint_height_recorded_at(subnet_id, Some(parent_finalities.0))
+        .await
+        .context("failed to read the last checkpoint recorded at the parent finality")?;
+    let mut earlier_checkpoints = Vec::new();
+    for height in
+        checkpoint_heights_above(recorded as u64, checkpoint.block_height.as_u64(), period)
+    {
+        let calldata = gateway.bitcoin_checkpoint_signatures_calldata(height)?;
+        let data = broadcaster
+            .fevm_view(Address::from(gateway.addr()), calldata, chain_id)
+            .await
+            .context("failed to read the Bitcoin signatures of an earlier checkpoint")?;
+        earlier_checkpoints.push((height, decode_bitcoin_checkpoint_signatures(&data)?));
+    }
+
     let checkpoint_psbt = parent_manager
         .get_checkpoint_transaction(
             subnet_id,
@@ -797,6 +823,7 @@ where
             parent_finalities.0,
             parent_finalities.1,
             fee_rate,
+            earlier_checkpoints,
         )
         .await?;
     tracing::trace!(

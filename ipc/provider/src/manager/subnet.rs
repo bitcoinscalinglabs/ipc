@@ -289,7 +289,10 @@ pub trait SubnetManager:
     /// It is only required when the parent subnet is bitcoin.
     /// `parent_finality` is `P_h` of the checkpoint, `previous_parent_finality` is `P_{h'}` of the
     /// previous checkpoint, `None` for the first checkpoint. `fee_rate` is the checkpoint's fee
-    /// rate `r_h` in sat/vB.
+    /// rate `r_h` in sat/vB. `earlier_checkpoints` holds, in subnet height order, the subnet
+    /// height of every earlier checkpoint that the monitor has not recorded at `P_h`, with its
+    /// checkpoint transaction and Bitcoin signatures as posted to the subnet.
+    #[allow(clippy::too_many_arguments)]
     async fn get_checkpoint_transaction(
         &self,
         subnet_id: &SubnetID,
@@ -298,6 +301,7 @@ pub trait SubnetManager:
         parent_finality: u64,
         previous_parent_finality: Option<u64>,
         fee_rate: u32,
+        earlier_checkpoints: Vec<(u64, ipc_api::checkpoint::BitcoinCheckpointSignatureQuorum)>,
     ) -> Result<ipc_api::checkpoint::BitcoinCheckpointSignature>;
 
     /// Fetches rewarded collaterals for a snapshot. Only supported when the parent subnet is Bitcoin.

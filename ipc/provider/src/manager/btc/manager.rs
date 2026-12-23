@@ -1229,6 +1229,7 @@ impl SubnetManager for BtcSubnetManager {
         parent_finality: u64,
         previous_parent_finality: Option<u64>,
         fee_rate: u32,
+        earlier_checkpoints: Vec<(u64, ipc_api::checkpoint::BitcoinCheckpointSignatureQuorum)>,
     ) -> Result<BitcoinCheckpointSignature> {
         tracing::debug!("Creating bitcoin signatures for checkpoint: {checkpoint:?}");
 
@@ -1243,6 +1244,7 @@ impl SubnetManager for BtcSubnetManager {
                 parent_finality,
                 previous_parent_finality,
                 fee_rate,
+                earlier_checkpoints,
             )?,
         });
 
@@ -1536,68 +1538,7 @@ impl BottomUpCheckpointRelayer for BtcSubnetManager {
         &self,
         subnet_id: &SubnetID,
     ) -> anyhow::Result<ChainEpoch> {
-        tracing::info!(
-            "getting last bottom up checkpoint height on btc with params: {subnet_id:?}"
-        );
-
-        let body = json!({
-            "jsonrpc": "2.0",
-            "method": "getsubnetcheckpoint",
-            "id": 1,
-            "params": {
-                "subnet_id": subnet_id.to_string(),
-            }
-        });
-
-        let resp = self
-            .client
-            .post(self.rpc_url.clone())
-            .json(&body)
-            .send()
-            .await?;
-
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "btc getlastcheckpointheight request failed with status: {}",
-                resp.status()
-            ));
-        }
-
-        let data = resp.json::<Value>().await?;
-
-        if let Some(err_obj) = data.get("error") {
-            let code = err_obj
-                .get("code")
-                .and_then(Value::as_i64)
-                .unwrap_or_default();
-            let message = err_obj
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("Unknown error");
-            let error_data = err_obj
-                .get("data")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            return Err(anyhow!(
-                "JSON-RPC error: code={}, message={}, details={}",
-                code,
-                message,
-                error_data
-            ));
-        }
-
-        let height = match data.get("result") {
-            Some(v) if v.is_null() => 0,
-            Some(v) => v
-                .get("checkpoint_height")
-                .and_then(Value::as_i64)
-                .ok_or_else(|| {
-                    anyhow!("No checkpoint_height found in getsubnetcheckpoint response")
-                })?,
-            None => return Err(anyhow!("No result found")),
-        };
-
-        Ok(height as ChainEpoch)
+        self.checkpoint_height_recorded_at(subnet_id, None).await
     }
 
     async fn checkpoints_missing_batch_transfer(
@@ -1652,8 +1593,83 @@ fn eth_address_of_x_only_key(key: &[u8]) -> Result<EthAddress> {
     Ok(EthAddress::from_slice(&hash[12..]))
 }
 
+impl BtcSubnetManager {
+    /// The subnet height of the last checkpoint that the monitor recorded at `bitcoin_height`,
+    /// or at its last processed Bitcoin height for `None`. 0 if it recorded none.
+    pub async fn checkpoint_height_recorded_at(
+        &self,
+        subnet_id: &SubnetID,
+        bitcoin_height: Option<u64>,
+    ) -> anyhow::Result<ChainEpoch> {
+        tracing::info!(
+            "getting last bottom up checkpoint height on btc with params: {subnet_id:?}"
+        );
+
+        let body = json!({
+            "jsonrpc": "2.0",
+            "method": "getsubnetcheckpoint",
+            "id": 1,
+            "params": {
+                "subnet_id": subnet_id.to_string(),
+                "max_block_height": bitcoin_height,
+            }
+        });
+
+        let resp = self
+            .client
+            .post(self.rpc_url.clone())
+            .json(&body)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "btc getlastcheckpointheight request failed with status: {}",
+                resp.status()
+            ));
+        }
+
+        let data = resp.json::<Value>().await?;
+
+        if let Some(err_obj) = data.get("error") {
+            let code = err_obj
+                .get("code")
+                .and_then(Value::as_i64)
+                .unwrap_or_default();
+            let message = err_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Unknown error");
+            let error_data = err_obj
+                .get("data")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            return Err(anyhow!(
+                "JSON-RPC error: code={}, message={}, details={}",
+                code,
+                message,
+                error_data
+            ));
+        }
+
+        let height = match data.get("result") {
+            Some(v) if v.is_null() => 0,
+            Some(v) => v
+                .get("checkpoint_height")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| {
+                    anyhow!("No checkpoint_height found in getsubnetcheckpoint response")
+                })?,
+            None => return Err(anyhow!("No result found")),
+        };
+
+        Ok(height as ChainEpoch)
+    }
+}
+
 /// The params of the `gencheckpointpsbt` request for the checkpoint, with the slash pre-signatures
 /// it carries: per output, its posted signatures in posting order. `fee_rate` is `r_h` in sat/vB.
+#[allow(clippy::too_many_arguments)]
 fn gen_checkpoint_psbt_params(
     subnet_id: &SubnetID,
     checkpoint: BottomUpCheckpoint,
@@ -1661,6 +1677,7 @@ fn gen_checkpoint_psbt_params(
     parent_finality: u64,
     previous_parent_finality: Option<u64>,
     fee_rate: u32,
+    earlier_checkpoints: Vec<(u64, ipc_api::checkpoint::BitcoinCheckpointSignatureQuorum)>,
 ) -> Result<Value> {
     // One entry per output with its posted signatures, in posting order
     let mut entries: std::collections::BTreeMap<(String, u32), Vec<String>> =
@@ -1780,6 +1797,14 @@ fn gen_checkpoint_psbt_params(
         "parent_finality_height": parent_finality,
         "previous_parent_finality_height": previous_parent_finality,
         "fee_rate":             fee_rate,
+        "earlier_checkpoints":  earlier_checkpoints
+            .into_iter()
+            .map(|(height, posted)| json!({
+                "checkpoint_height": height,
+                "unsigned_psbt_base64": posted.unsigned_psbt.0,
+                "signatures": chunked_signatures(posted.signatures),
+            }))
+            .collect::<Vec<_>>(),
     }))
 }
 
@@ -2689,6 +2714,7 @@ pub(crate) mod tests {
             1090,
             Some(1089),
             2,
+            vec![],
         )
         .unwrap();
         assert_eq!(params["slash_pre_signature_count"], 3);
@@ -2743,9 +2769,16 @@ pub(crate) mod tests {
             transfer(&test_subnet_id(), &btc, 3),
             transfer(&test_subnet_id(), &eam, 4),
         ];
-        let params =
-            gen_checkpoint_psbt_params(&test_subnet_id(), checkpoint, vec![], 1090, Some(1089), 2)
-                .unwrap();
+        let params = gen_checkpoint_psbt_params(
+            &test_subnet_id(),
+            checkpoint,
+            vec![],
+            1090,
+            Some(1089),
+            2,
+            vec![],
+        )
+        .unwrap();
 
         assert_eq!(
             params["withdrawals"],
@@ -2772,9 +2805,16 @@ pub(crate) mod tests {
             transfer(&SubnetID::new_root(4), &Address::new_id(10), 0),
             transfer(&test_subnet_id(), &Address::new_id(10), 1),
         ];
-        let params =
-            gen_checkpoint_psbt_params(&test_subnet_id(), checkpoint, vec![], 1090, Some(1089), 2)
-                .unwrap();
+        let params = gen_checkpoint_psbt_params(
+            &test_subnet_id(),
+            checkpoint,
+            vec![],
+            1090,
+            Some(1089),
+            2,
+            vec![],
+        )
+        .unwrap();
         assert_eq!(params["checkpoint_height"], 30);
         assert_eq!(params["checkpoint_hash"], hex::encode([1; 32]));
         assert_eq!(params["next_committee_configuration_number"], 7);
@@ -2824,8 +2864,15 @@ pub(crate) mod tests {
                 envelope(kind, &subnet, &recipient, valid, 3),
                 transfer(&SubnetID::new_root(4), &btc, 4),
             ];
-            let result =
-                gen_checkpoint_psbt_params(&subnet, checkpoint, vec![], 1090, Some(1089), 2);
+            let result = gen_checkpoint_psbt_params(
+                &subnet,
+                checkpoint,
+                vec![],
+                1090,
+                Some(1089),
+                2,
+                vec![],
+            );
             assert!(result.is_ok(), "{field}: {result:?}");
             let params = result.unwrap();
             assert_eq!(params[field].as_array().unwrap().len(), 2, "{field}");
@@ -2853,6 +2900,7 @@ pub(crate) mod tests {
                 p_h,
                 previous,
                 2,
+                vec![],
             )
             .unwrap();
             assert_eq!(params["parent_finality_height"], p_h);
@@ -3307,10 +3355,67 @@ pub(crate) mod tests {
 
     #[test]
     fn gen_checkpoint_psbt_params_hold_the_fee_rate() {
-        let params =
-            gen_checkpoint_psbt_params(&test_subnet_id(), checkpoint_at_30(0), vec![], 7, None, 9)
-                .unwrap();
+        let params = gen_checkpoint_psbt_params(
+            &test_subnet_id(),
+            checkpoint_at_30(0),
+            vec![],
+            7,
+            None,
+            9,
+            vec![],
+        )
+        .unwrap();
         assert_eq!(params["fee_rate"], 9);
+    }
+
+    #[test]
+    fn gen_checkpoint_psbt_params_hold_the_earlier_checkpoints_in_subnet_height_order() {
+        let posted = |psbt: &str, signatures: Vec<Vec<u8>>| {
+            ipc_api::checkpoint::BitcoinCheckpointSignatureQuorum {
+                unsigned_psbt: ipc_api::checkpoint::UnsignedPsbt(psbt.to_owned()),
+                signatures,
+                transfer_tx: ipc_api::checkpoint::BitcoinTx(String::new()),
+            }
+        };
+        let earlier = vec![
+            (10, posted("cHNidP8x", vec![vec![1u8; 128], vec![2u8; 64]])),
+            (20, posted("", vec![])),
+        ];
+        let params = gen_checkpoint_psbt_params(
+            &test_subnet_id(),
+            checkpoint_at_30(0),
+            vec![],
+            7,
+            None,
+            9,
+            earlier,
+        )
+        .unwrap();
+        assert_eq!(
+            params["earlier_checkpoints"],
+            json!([
+                {
+                    "checkpoint_height": 10,
+                    "unsigned_psbt_base64": "cHNidP8x",
+                    "signatures": [
+                        [hex::encode([1u8; 64]), hex::encode([1u8; 64])],
+                        [hex::encode([2u8; 64])],
+                    ],
+                },
+                {"checkpoint_height": 20, "unsigned_psbt_base64": "", "signatures": []},
+            ])
+        );
+        let none = gen_checkpoint_psbt_params(
+            &test_subnet_id(),
+            checkpoint_at_30(0),
+            vec![],
+            7,
+            None,
+            9,
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(none["earlier_checkpoints"], json!([]));
     }
 
     #[tokio::test]

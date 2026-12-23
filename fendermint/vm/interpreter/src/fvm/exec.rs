@@ -325,6 +325,7 @@ where
                                 block_height,
                                 subnet_id,
                                 parent_manager,
+                                period,
                             )
                             .await;
                             if let Err(e) = res {

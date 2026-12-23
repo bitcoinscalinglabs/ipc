@@ -1169,6 +1169,7 @@ impl SubnetManager for EthSubnetManager {
         _parent_finality: u64,
         _previous_parent_finality: Option<u64>,
         _fee_rate: u32,
+        _earlier_checkpoints: Vec<(u64, ipc_api::checkpoint::BitcoinCheckpointSignatureQuorum)>,
     ) -> Result<ipc_api::checkpoint::BitcoinCheckpointSignature> {
         unimplemented!(
             "Checkpointing on evm parent subnets does not need to contact the parent subnet"

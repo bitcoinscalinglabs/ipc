@@ -378,6 +378,17 @@ impl<DB: Blockstore + Clone> GatewayCaller<DB> {
             .ok_or_else(|| anyhow!("no calldata for reading slash pre-signatures"))
     }
 
+    /// Calldata of the read of the checkpoint transaction posted for the checkpoint at `height`
+    /// and its Bitcoin signatures, decoded by `decode_bitcoin_checkpoint_signatures`.
+    pub fn bitcoin_checkpoint_signatures_calldata(&self, height: u64) -> anyhow::Result<et::Bytes> {
+        let call = self
+            .checkpointing
+            .contract()
+            .get_bitcoin_checkpoint_signatures(et::U256::from(height));
+        call.calldata()
+            .ok_or_else(|| anyhow!("no calldata for reading Bitcoin checkpoint signatures"))
+    }
+
     /// Calldata of the post of a slash pre-signature, stored under the sender's address.
     pub fn add_slash_pre_signature_calldata(
         &self,
@@ -529,6 +540,21 @@ pub fn decode_slash_output(
     use ethers::abi::AbiDecode;
     checkpointing_facet::GetSlashOutputReturn::decode(data)
         .context("failed to decode a slash output")
+}
+
+/// Decodes the result of the call built by
+/// `GatewayCaller::bitcoin_checkpoint_signatures_calldata`.
+pub fn decode_bitcoin_checkpoint_signatures(
+    data: &[u8],
+) -> anyhow::Result<ipc_api::checkpoint::BitcoinCheckpointSignatureQuorum> {
+    use ethers::abi::AbiDecode;
+    let posted = checkpointing_facet::GetBitcoinCheckpointSignaturesReturn::decode(data)
+        .context("failed to decode Bitcoin checkpoint signatures")?;
+    Ok(ipc_api::checkpoint::BitcoinCheckpointSignatureQuorum {
+        unsigned_psbt: ipc_api::checkpoint::UnsignedPsbt::encode(&posted.psbt)?,
+        signatures: posted.signatures.iter().map(|s| s.to_vec()).collect(),
+        transfer_tx: ipc_api::checkpoint::BitcoinTx::encode(&posted.batch_transfer_tx)?,
+    })
 }
 
 /// Decodes the result of the call built by `GatewayCaller::slash_pre_signatures_calldata`.
