@@ -1366,6 +1366,26 @@ mod tests {
         assert_eq!(heights(100, 300), vec![200]);
     }
 
+    /// `(last recorded checkpoint height, checkpoint height, period)` and the heights of the
+    /// earlier checkpoints that Fendermint sends.
+    #[test]
+    fn checkpoint_heights_above_the_last_recorded_and_below_the_checkpoint_are_in_subnet_height_order(
+    ) {
+        for (recorded, height, period, expected) in [
+            (0, 10, 10, vec![]),
+            (0, 40, 10, vec![10, 20, 30]),
+            (10, 40, 10, vec![20, 30]),
+            (20, 40, 10, vec![30]),
+            (30, 40, 10, vec![]),
+            (14, 35, 7, vec![21, 28]),
+        ] {
+            assert_eq!(
+                checkpoint_heights_above(recorded, height, period).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
     /// `(rate, recorded at)` of a checkpoint and the subnet final height 100.
     #[test]
     fn bitcoin_signatures_wait_until_the_subnet_block_that_records_the_fee_rate_is_final() {
