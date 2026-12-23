@@ -1978,6 +1978,43 @@ contract GatewayActorDiamondTest is Test, IntegrationTestBase, SubnetWithNativeT
         require(gatewayDiamond.getter().getCheckpointFeeRate(3 * p).rate == 10, "a recorded rate stays");
     }
 
+    /// Many checkpoints before the first fee estimates that count: the checkpoint that records the first fee rate
+    /// costs no more gas, and every earlier checkpoint gets the rate.
+    function testGatewayDiamond_feeRate_manyCheckpointsBeforeTheFirstRate() public {
+        uint256 p = gatewayDiamond.getter().bottomUpCheckPeriod();
+        (uint256[] memory keys, bytes32 root, bytes32[][] memory proofs) = feeValidators(weightsOf(triple(66, 1, 33)));
+        uint256 n = 300;
+        for (uint256 i = 1; i <= n; i++) {
+            createFeeCheckpoint(i * p, root, 100);
+        }
+        require(gatewayDiamond.getter().getCheckpointFeeRate(n * p).rate == 0, "no fee estimates count");
+        signFeeCheckpoint(n * p, keys[0], proofs[0], 66, 10);
+        signFeeCheckpoint(n * p, keys[1], proofs[1], 1, 30);
+
+        uint256 first = (n + 1) * p;
+        BottomUpCheckpoint memory checkpoint = feeCheckpoint(first);
+        vm.prank(FilAddress.SYSTEM_ACTOR);
+        uint256 gasBefore = gasleft();
+        gatewayDiamond.checkpointer().createBottomUpCheckpoint(
+            checkpoint,
+            root,
+            100,
+            ActivityHelper.dummyActivityRollup()
+        );
+        require(gasBefore - gasleft() < 2_000_000, "the gas does not grow with the earlier checkpoints");
+
+        for (uint256 i = 1; i <= n + 1; i++) {
+            CheckpointFeeRate memory rate = gatewayDiamond.getter().getCheckpointFeeRate(i * p);
+            require(rate.rate == 10 && rate.recordedAt == first, "every earlier checkpoint gets the rate");
+        }
+        require(gatewayDiamond.getter().getCheckpointFeeRate(0).rate == 0, "no checkpoint at height 0");
+
+        createFeeCheckpoint(first + p, root, 100);
+        CheckpointFeeRate memory next = gatewayDiamond.getter().getCheckpointFeeRate(first + p);
+        require(next.rate == 10 && next.recordedAt == first + p, "a later checkpoint records its own");
+        require(gatewayDiamond.getter().getCheckpointFeeRate(n * p).recordedAt == first, "a recorded rate stays");
+    }
+
     function testGatewayDiamond_feeEstimates_doNotCountAtTheQuorum() public {
         uint256 p = gatewayDiamond.getter().bottomUpCheckPeriod();
         uint256[] memory weights = new uint256[](4);

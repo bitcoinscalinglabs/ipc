@@ -194,6 +194,10 @@ contract GatewayGetterFacet {
 
     /// @notice The fee rate `r_h` of the checkpoint of height `h` and the subnet height that recorded it.
     function getCheckpointFeeRate(uint256 h) external view returns (CheckpointFeeRate memory) {
+        CheckpointFeeRate storage first = s.firstCheckpointFeeRate;
+        if (h <= first.recordedAt && s.bottomUpCheckpoints[h].blockHeight != 0) {
+            return first;
+        }
         return s.checkpointFeeRates[h];
     }
 

@@ -81,17 +81,16 @@ contract CheckpointingFacet is GatewayActorModifiers {
         LibGateway.storeBottomUpCheckpoint(checkpoint);
 
         s.checkpointTotalPower[checkpoint.blockHeight] = membershipWeight;
-        s.checkpointsWithoutFeeRate.push(checkpoint.blockHeight);
         if (s.feeEstimatesHeight != 0) {
             CheckpointFeeRate memory feeRate = CheckpointFeeRate({
                 rate: feeEstimatesMedian(s.feeEstimatesHeight),
                 recordedAt: checkpoint.blockHeight
             });
-            uint256[] storage heights = s.checkpointsWithoutFeeRate;
-            for (uint256 i = 0; i < heights.length; i++) {
-                s.checkpointFeeRates[heights[i]] = feeRate;
+            if (s.firstCheckpointFeeRate.recordedAt == 0) {
+                s.firstCheckpointFeeRate = feeRate;
+            } else {
+                s.checkpointFeeRates[checkpoint.blockHeight] = feeRate;
             }
-            delete s.checkpointsWithoutFeeRate;
         }
 
         emit ActivityRollupRecorded(uint64(checkpoint.blockHeight), activity);

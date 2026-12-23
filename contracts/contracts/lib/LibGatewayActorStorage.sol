@@ -121,8 +121,8 @@ struct GatewayActorStorage {
     uint256 feeEstimatesHeight;
     /// @notice The fee rate `r_h` of each checkpoint height.
     mapping(uint256 => CheckpointFeeRate) checkpointFeeRates;
-    /// @notice The checkpoint heights created while no checkpoint's fee estimates count.
-    uint256[] checkpointsWithoutFeeRate;
+    /// @notice The first fee rate recorded: `r_h` of every checkpoint height up to the subnet height that recorded it.
+    CheckpointFeeRate firstCheckpointFeeRate;
 }
 
 struct TokenMetadata {
