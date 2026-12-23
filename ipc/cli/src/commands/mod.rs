@@ -271,23 +271,29 @@ mod tests {
     #[test]
     fn fee_rate_is_a_whole_number_of_sat_per_vb_and_yes_confirms_in_the_first_request() {
         let parse = |args: &[&str]| Command::try_parse_from([&["x"], args].concat());
-        let fee = parse(&["--fee-rate", "5"]).unwrap().fee;
-        assert_eq!(
-            fee.first(),
-            BtcFee {
-                fee_rate: Some(5),
-                confirm: false
-            }
-        );
-        let fee = parse(&["--yes"]).unwrap().fee;
-        assert_eq!(
-            fee.first(),
-            BtcFee {
-                fee_rate: None,
-                confirm: true
-            }
-        );
-        for bad in ["-1", "2.5"] {
+        let max = u64::MAX.to_string();
+        let cases: &[(&[&str], Option<u64>, bool)] = &[
+            (&[], None, false),
+            (&["--fee-rate", "1"], Some(1), false),
+            (&["--fee-rate", "5"], Some(5), false),
+            (&["--fee-rate", "100"], Some(100), false),
+            (&["--fee-rate", "101"], Some(101), false),
+            (&["--fee-rate", max.as_str()], Some(u64::MAX), false),
+            (&["--yes"], None, true),
+            (&["--fee-rate", "7", "--yes"], Some(7), true),
+            (&["--fee-rate", "177", "--yes"], Some(177), true),
+        ];
+        for (args, fee_rate, confirm) in cases {
+            assert_eq!(
+                parse(args).unwrap().fee.first(),
+                BtcFee {
+                    fee_rate: *fee_rate,
+                    confirm: *confirm
+                },
+                "{args:?}"
+            );
+        }
+        for bad in ["-1", "2.5", "1e2", "NaN"] {
             assert!(parse(&["--fee-rate", bad]).is_err(), "{bad}");
         }
     }

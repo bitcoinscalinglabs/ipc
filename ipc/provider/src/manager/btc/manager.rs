@@ -3254,7 +3254,19 @@ pub(crate) mod tests {
         for fee in [
             BtcFee::default(),
             BtcFee {
+                fee_rate: Some(101),
+                confirm: false,
+            },
+            BtcFee {
+                fee_rate: None,
+                confirm: true,
+            },
+            BtcFee {
                 fee_rate: Some(5),
+                confirm: true,
+            },
+            BtcFee {
+                fee_rate: Some(u64::MAX),
                 confirm: true,
             },
         ] {
@@ -3355,17 +3367,19 @@ pub(crate) mod tests {
 
     #[test]
     fn gen_checkpoint_psbt_params_hold_the_fee_rate() {
-        let params = gen_checkpoint_psbt_params(
-            &test_subnet_id(),
-            checkpoint_at_30(0),
-            vec![],
-            7,
-            None,
-            9,
-            vec![],
-        )
-        .unwrap();
-        assert_eq!(params["fee_rate"], 9);
+        for rate in [1, 9, u32::MAX] {
+            let params = gen_checkpoint_psbt_params(
+                &test_subnet_id(),
+                checkpoint_at_30(0),
+                vec![],
+                7,
+                None,
+                rate,
+                vec![],
+            )
+            .unwrap();
+            assert_eq!(params["fee_rate"], rate);
+        }
     }
 
     #[test]

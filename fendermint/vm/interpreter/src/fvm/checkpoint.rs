@@ -1386,12 +1386,22 @@ mod tests {
         }
     }
 
-    /// `(rate, recorded at)` of a checkpoint and the subnet final height 100.
+    /// `(rate, recorded at)` of a checkpoint, the subnet final height and the rate to sign at.
     #[test]
     fn bitcoin_signatures_wait_until_the_subnet_block_that_records_the_fee_rate_is_final() {
-        assert_eq!(super::fee_rate_to_sign(0, 0, 100), None);
-        assert_eq!(super::fee_rate_to_sign(7, 101, 100), None);
-        assert_eq!(super::fee_rate_to_sign(7, 100, 100), Some(7));
-        assert_eq!(super::fee_rate_to_sign(7, 30, 100), Some(7));
+        for (rate, recorded_at, final_height, expected) in [
+            (0, 0, 100, None),
+            (0, 0, u64::MAX, None),
+            (7, 101, 100, None),
+            (7, 100, 100, Some(7)),
+            (7, 30, 100, Some(7)),
+            (u32::MAX, 100, 100, Some(u32::MAX)),
+        ] {
+            assert_eq!(
+                super::fee_rate_to_sign(rate, recorded_at, final_height),
+                expected,
+                "rate {rate} recorded at {recorded_at}, final height {final_height}"
+            );
+        }
     }
 }
