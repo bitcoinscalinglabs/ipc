@@ -3339,30 +3339,43 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_high_fee_gives_the_fee_rate_of_the_error() {
-        let (manager, requests) = provider_mock(
-            0,
-            json!({"jsonrpc": "2.0", "id": 1, "error": {
-                "code": -32006,
-                "message": "needs the confirmation: fee 0.00024 BTC at 120 sat/vB, fee rate above 100 sat/vB",
-                "data": {"fee": 24000, "fee_rate": 120, "conditions": ["fee rate above 100 sat/vB"]},
-            }}),
-        );
-        let error = manager
-            .unstake_ue(test_subnet_id(), BtcFee::default())
-            .await
-            .unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<NeedsConfirmation>().unwrap().fee_rate,
-            120
-        );
-        assert!(
-            error.to_string().contains(
-                "JSON-RPC error: code=-32006, message=needs the confirmation: fee 0.00024 BTC at 120 sat/vB"
+    async fn a_high_fee_or_a_join_near_the_cutoff_gives_the_fee_rate_of_the_error() {
+        for (message, fee_rate, condition) in [
+            (
+                "needs the confirmation: fee 0.00024 BTC at 120 sat/vB, fee rate above 100 sat/vB",
+                120,
+                "fee rate above 100 sat/vB",
             ),
-            "{error}"
-        );
-        assert_eq!(calls(&requests), 1);
+            (
+                "needs the confirmation: the join transaction may be included after the cutoff",
+                177,
+                "join near the cutoff",
+            ),
+        ] {
+            let (manager, requests) = provider_mock(
+                0,
+                json!({"jsonrpc": "2.0", "id": 1, "error": {
+                    "code": -32006,
+                    "message": message,
+                    "data": {"fee": 24000, "fee_rate": fee_rate, "conditions": [condition]},
+                }}),
+            );
+            let error = manager
+                .unstake_ue(test_subnet_id(), BtcFee::default())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<NeedsConfirmation>().unwrap().fee_rate,
+                fee_rate
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("JSON-RPC error: code=-32006, message={message}")),
+                "{error}"
+            );
+            assert_eq!(calls(&requests), 1);
+        }
     }
 
     #[test]

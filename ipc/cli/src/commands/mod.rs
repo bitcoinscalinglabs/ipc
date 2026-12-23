@@ -330,38 +330,107 @@ mod tests {
     #[test]
     fn a_high_fee_or_a_join_near_the_cutoff_is_sent_again_on_yes_with_the_confirmation_and_the_fee_rate_of_the_error(
     ) {
-        let fee = FeeArgs {
-            fee_rate: Some(5),
-            yes: false,
-        };
-        for condition in ["fee rate above 100 sat/vB", "join near the cutoff"] {
-            let error = || needs_confirmation(condition);
-            assert_eq!(
-                fee.again_with(error(), Some(&b"y\n"[..])).unwrap(),
-                BtcFee {
-                    fee_rate: Some(120),
-                    confirm: true
-                },
-                "{condition}"
-            );
-            for answer in ["\n", "n\n", "no\n"] {
-                let error = fee
-                    .again_with(error(), Some(answer.as_bytes()))
-                    .unwrap_err();
-                assert!(error.to_string().contains(condition), "{answer:?}");
-                assert!(error.downcast_ref::<NeedsConfirmation>().is_some());
+        for fee_rate in [None, Some(5)] {
+            let fee = FeeArgs {
+                fee_rate,
+                yes: false,
+            };
+            for condition in ["fee rate above 100 sat/vB", "join near the cutoff"] {
+                let error = || needs_confirmation(condition);
+                for answer in ["y\n", "Y\n", "yes\n", "YES\n"] {
+                    assert_eq!(
+                        fee.again_with(error(), Some(answer.as_bytes())).unwrap(),
+                        BtcFee {
+                            fee_rate: Some(120),
+                            confirm: true
+                        },
+                        "{condition}: {answer:?}"
+                    );
+                }
+                // Another answer, or the end of the input
+                for answer in [
+                    "",
+                    "\n",
+                    "n\n",
+                    "N\n",
+                    "no\n",
+                    "yesterday\n",
+                    "true\n",
+                    "send\n",
+                ] {
+                    let error = fee
+                        .again_with(error(), Some(answer.as_bytes()))
+                        .unwrap_err();
+                    assert!(error.to_string().contains(condition), "{answer:?}");
+                    assert_eq!(
+                        error.downcast_ref::<NeedsConfirmation>().unwrap().fee_rate,
+                        120
+                    );
+                }
+                // Without a terminal
+                let error = fee.again_with(error(), None::<&[u8]>).unwrap_err();
+                assert_eq!(
+                    error.downcast_ref::<NeedsConfirmation>().unwrap().fee_rate,
+                    120,
+                    "{condition}"
+                );
             }
-            // Without a terminal
-            let error = fee.again_with(error(), None::<&[u8]>).unwrap_err();
-            assert!(
-                error.downcast_ref::<NeedsConfirmation>().is_some(),
-                "{condition}"
-            );
         }
         // Another error
+        let fee = FeeArgs {
+            fee_rate: None,
+            yes: false,
+        };
         let error = fee
             .again_with(anyhow::anyhow!("refused"), Some(&b"y\n"[..]))
             .unwrap_err();
         assert_eq!(error.to_string(), "refused");
+    }
+
+    /// The test that `the_confirmation_question_follows_the_error_on_a_terminal_only` runs in a
+    /// child process, to read its output.
+    const CONFIRMATION_CHILD: &str = "IPC_CLI_CONFIRMATION_CHILD";
+
+    /// On a terminal the error is shown, then `Send anyway? [y/N]`; without a terminal neither.
+    #[test]
+    fn the_confirmation_question_follows_the_error_on_a_terminal_only() {
+        let test = "the_confirmation_question_follows_the_error_on_a_terminal_only";
+        if let Ok(case) = std::env::var(CONFIRMATION_CHILD) {
+            let (condition, terminal) = case.split_once(',').unwrap();
+            let terminal = (terminal == "terminal").then_some(&b"y\n"[..]);
+            let fee = FeeArgs {
+                fee_rate: None,
+                yes: false,
+            };
+            let result = fee.again_with(needs_confirmation(condition), terminal);
+            assert_eq!(result.is_ok(), terminal.is_some());
+            eprintln!("confirmation child completed");
+            return;
+        }
+        let module = module_path!().split_once("::").unwrap().1;
+        for condition in ["fee rate above 100 sat/vB", "join near the cutoff"] {
+            for terminal in ["terminal", "none"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &format!("{module}::{test}"), "--nocapture"])
+                    .env(CONFIRMATION_CHILD, format!("{condition},{terminal}"))
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .unwrap();
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(output.status.success(), "{text}");
+                assert!(text.contains("confirmation child completed"), "{text}");
+                let question = text.find("Send anyway? [y/N]");
+                if terminal == "terminal" {
+                    let error = text.find(condition).expect("the error is shown");
+                    assert!(question.is_some_and(|q| error < q), "{text}");
+                } else {
+                    assert!(question.is_none(), "{text}");
+                }
+            }
+        }
     }
 }
