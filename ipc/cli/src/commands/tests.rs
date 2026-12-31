@@ -796,6 +796,65 @@ async fn a_missing_subnet_error_names_the_requested_subnet_and_known_subnets() {
     assert!(cli.requests.lock().unwrap().is_empty());
 }
 
+fn import_arguments<'a>(subnet: &'a str, wallet_type: &'a str) -> Vec<&'a str> {
+    let mut args = vec![
+        "wallet",
+        "import",
+        "--subnet",
+        subnet,
+        "--wallet-type",
+        wallet_type,
+        "--path",
+        "key",
+    ];
+    if wallet_type == "eots" {
+        args.extend(["--nonce-seed-path", "seed"]);
+    }
+    args
+}
+
+#[tokio::test]
+async fn key_imports_send_absolute_paths_to_the_provider_and_succeed() {
+    let cli = TestCli::new(|request| {
+        result(match request["method"].as_str().unwrap() {
+            "importvalidatorkey" => json!({"pubkey": VALIDATOR_KEY}),
+            "importeotskey" => json!({"pk_eots": VALIDATOR_KEY}),
+            method => panic!("unexpected provider method {method}"),
+        })
+    });
+    std::fs::write(cli.directory.path().join("key"), "01".repeat(32)).unwrap();
+    std::fs::write(cli.directory.path().join("seed"), "02".repeat(32)).unwrap();
+    for (wallet_type, method) in [("btc", "importvalidatorkey"), ("eots", "importeotskey")] {
+        cli.requests.lock().unwrap().clear();
+        success(cli.run(&import_arguments(&cli.subnet, wallet_type)).await);
+        let requests = cli.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["method"], method);
+        let params = &requests[0]["params"];
+        assert_eq!(params["subnet_id"], cli.subnet);
+        assert_eq!(params["path"], json!(cli.directory.path().join("key")));
+        if wallet_type == "eots" {
+            assert_eq!(
+                params["nonce_seed_path"],
+                json!(cli.directory.path().join("seed"))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn refused_key_imports_print_the_error_and_exit_with_one() {
+    let cli = TestCli::new(|_| error(-32000, "key import refused", Value::Null));
+    std::fs::write(cli.directory.path().join("key"), "01".repeat(32)).unwrap();
+    std::fs::write(cli.directory.path().join("seed"), "02".repeat(32)).unwrap();
+    for wallet_type in ["btc", "eots"] {
+        failure(
+            cli.run(&import_arguments(&cli.subnet, wallet_type)).await,
+            "key import refused",
+        );
+    }
+}
+
 const QUESTION: &str = "Send anyway? [y/N]";
 
 fn fund_requests(cli: &TestCli) -> Vec<Value> {
