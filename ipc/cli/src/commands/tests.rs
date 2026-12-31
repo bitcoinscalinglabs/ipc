@@ -857,6 +857,23 @@ async fn refused_key_imports_print_the_error_and_exit_with_one() {
 
 const QUESTION: &str = "Send anyway? [y/N]";
 
+fn confirmation_reply(request: &Value) -> Value {
+    if request["method"] == "getconfirmedcount" || request["params"]["confirm"] == true {
+        transaction_reply(request)
+    } else {
+        let reason = match request["method"].as_str().unwrap() {
+            "joinsubnet" => "join near the cutoff",
+            "fundsubnet" => "high fee",
+            method => panic!("unexpected provider method {method}"),
+        };
+        error(
+            -32006,
+            reason,
+            json!({"fee": 5050, "fee_rate": 101, "conditions": [reason]}),
+        )
+    }
+}
+
 fn fund_requests(cli: &TestCli) -> Vec<Value> {
     cli.requests
         .lock()
@@ -865,6 +882,129 @@ fn fund_requests(cli: &TestCli) -> Vec<Value> {
         .filter(|request| request["method"] == "fundsubnet")
         .cloned()
         .collect()
+}
+
+#[tokio::test]
+async fn a_confirmation_refusal_without_a_terminal_exits_with_the_error() {
+    let cli = TestCli::new(confirmation_reply);
+    let stderr = failure(cli.run(&fund_arguments(&cli.subnet)).await, "high fee");
+    assert!(!stderr.contains(QUESTION), "{stderr}");
+    let requests = fund_requests(&cli);
+    assert_eq!(requests.len(), 1);
+    assert_ne!(requests[0]["params"]["confirm"], true);
+}
+
+#[tokio::test]
+async fn yes_confirms_the_first_request_without_a_terminal() {
+    let cli = TestCli::new(confirmation_reply);
+    let mut arguments = fund_arguments(&cli.subnet);
+    arguments.splice(7..7, ["--yes", "--fee-rate", "101"]);
+    let stdout = success(cli.run(&arguments).await);
+    assert_line(&stdout, "fund transaction submitted at height: 172");
+    assert!(!stdout.contains(QUESTION), "{stdout}");
+    let requests = fund_requests(&cli);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["params"]["confirm"], true);
+    assert_eq!(requests[0]["params"]["fee_rate"], 101);
+}
+
+#[cfg(target_os = "linux")]
+async fn run_on_terminal(cli: &TestCli, arguments: &[&str], input: &[u8]) -> Output {
+    use std::{ffi::c_void, fs::File, io::Write, os::fd::FromRawFd, ptr};
+
+    #[link(name = "util")]
+    extern "C" {
+        fn openpty(
+            master: *mut i32,
+            slave: *mut i32,
+            name: *mut i8,
+            term: *const c_void,
+            size: *const c_void,
+        ) -> i32;
+    }
+
+    let (mut master, mut slave) = (-1, -1);
+    // openpty returns two new file descriptors on success.
+    let result = unsafe {
+        openpty(
+            &mut master,
+            &mut slave,
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null(),
+        )
+    };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    let mut master = unsafe { File::from_raw_fd(master) };
+    let slave = unsafe { File::from_raw_fd(slave) };
+    master.write_all(input).unwrap();
+    let mut command = cli.command(arguments);
+    command.stdin(slave);
+    tokio::task::spawn_blocking(move || {
+        let output = run_command(command);
+        drop(master);
+        output
+    })
+    .await
+    .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn terminal_approval_follows_the_error_and_retries_with_the_fee_rate_given() {
+    let cli = TestCli::new(confirmation_reply);
+    cli.import_validator_key().await;
+    for (args, reason, method, expected) in [
+        (
+            fund_arguments(&cli.subnet),
+            "high fee",
+            "fundsubnet",
+            "fund transaction submitted at height: 172",
+        ),
+        (
+            join_ue_arguments(&cli.subnet),
+            "join near the cutoff",
+            "joinsubnet",
+            "join-ue transaction submitted at height: 172",
+        ),
+    ] {
+        cli.requests.lock().unwrap().clear();
+        let output = run_on_terminal(&cli, &args, b"y\n").await;
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout.find(reason).unwrap() < stdout.find(QUESTION).unwrap(),
+            "{stdout}"
+        );
+        assert_line(&stdout, expected);
+        let requests = cli.requests.lock().unwrap();
+        let attempts: Vec<_> = requests
+            .iter()
+            .filter(|request| request["method"] == method)
+            .collect();
+        assert_eq!(attempts.len(), 2);
+        let mut expected = attempts[0]["params"].clone();
+        assert_ne!(expected["confirm"], true);
+        expected["confirm"] = json!(true);
+        expected["fee_rate"] = json!(101);
+        assert_eq!(attempts[1]["params"], expected);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn terminal_decline_or_eof_ends_with_the_error_without_a_second_request() {
+    let cli = TestCli::new(confirmation_reply);
+    for input in [b"n\n".as_slice(), b"\x04".as_slice()] {
+        cli.requests.lock().unwrap().clear();
+        let output = run_on_terminal(&cli, &fund_arguments(&cli.subnet), input).await;
+        let stderr = failure(output, "high fee");
+        assert!(
+            stderr.find("high fee").unwrap() < stderr.find(QUESTION).unwrap(),
+            "{stderr}"
+        );
+        assert_eq!(fund_requests(&cli).len(), 1);
+    }
 }
 
 fn evm_calldata(request: &Value) -> &str {
