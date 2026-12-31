@@ -1130,6 +1130,72 @@ async fn a_failed_bitcoin_signature_does_not_stop_the_next_checkpoint() {
 }
 
 #[tokio::test]
+async fn every_earlier_checkpoint_above_the_last_recorded_is_sent_in_height_order() {
+    let client = SubnetClient::new();
+    for (recorded, expected) in [(0, vec![10, 20]), (10, vec![20]), (20, vec![])] {
+        let provider = Provider::new(move |request| {
+            if request["method"] == "getsubnetcheckpoint" {
+                assert_eq!(request["params"]["max_block_height"], 530);
+                let result = if recorded == 0 {
+                    Value::Null
+                } else {
+                    json!({"checkpoint_height":recorded})
+                };
+                return json!({"result": result});
+            }
+            provider_reply(request)
+        });
+        broadcast(
+            &client,
+            &provider,
+            vec![checkpoint_to_sign(30, Some(20))],
+            false,
+        )
+        .await
+        .unwrap();
+        let requests = provider.requests.lock().unwrap();
+        let signing = requests
+            .iter()
+            .find(|r| r["method"] == "gencheckpointpsbt")
+            .unwrap();
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|height: u8| {
+                json!({
+                    "checkpoint_height": height,
+                    "unsigned_psbt_base64": STANDARD.encode([height]),
+                    "signatures": [[hex::encode([height; 64])]]
+                })
+            })
+            .collect();
+        assert_eq!(signing["params"]["earlier_checkpoints"], json!(expected));
+    }
+}
+
+#[tokio::test]
+async fn signing_uses_the_parent_finality_of_the_previous_checkpoint() {
+    let provider = Provider::new(provider_reply);
+    let client = SubnetClient::new();
+    let previous =
+        previous_checkpoint_height(30, 10, |h| Ok(client.checkpoints.contains_key(&h))).unwrap();
+    broadcast(
+        &client,
+        &provider,
+        vec![checkpoint_to_sign(30, previous)],
+        false,
+    )
+    .await
+    .unwrap();
+    let requests = provider.requests.lock().unwrap();
+    let signing = requests
+        .iter()
+        .find(|r| r["method"] == "gencheckpointpsbt")
+        .unwrap();
+    assert_eq!(signing["params"]["parent_finality_height"], 530);
+    assert_eq!(signing["params"]["previous_parent_finality_height"], 520);
+}
+
+#[tokio::test]
 async fn fresh_rates_request_bitcoin_signatures_on_the_first_signing() {
     let provider = Provider::new(|request| {
         if request["method"] == "getsubnetcheckpoint" {
