@@ -936,6 +936,46 @@ fn post_gateway_call(
 }
 
 #[tokio::test]
+async fn the_first_resigning_after_synchronization_checks_earlier_checkpoints() {
+    let client = SubnetClient::new();
+    let (store, mut params) = subnet_state(&client).await;
+    for height in [10, 20, 30, 40] {
+        let mut state = executing_at(&store, &params, &client, height);
+        create_checkpoint_in_state(&mut state, height as u64);
+        params.state_root = state.commit().unwrap().0;
+    }
+
+    let gateway = GatewayCaller::default();
+    let mut state = executing_at(&store, &params, &client, 40);
+    let signing_heights = |state: &mut FvmExecState<MemoryBlockstore>| {
+        checkpoints_to_resign(&gateway, state, client.key, 40, Some(10), 10)
+            .unwrap()
+            .into_iter()
+            .filter(|checkpoint| checkpoint.bitcoin_signature)
+            .map(|checkpoint| checkpoint.checkpoint.block_height.as_u64())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(signing_heights(&mut state), [20, 30]);
+
+    let checkpoint = gateway
+        .bottom_up_checkpoint(&mut state, 20)
+        .unwrap()
+        .unwrap();
+    let calldata = gateway
+        .add_bitcoin_checkpoint_signature_calldata(
+            &convert_checkpoint(checkpoint).unwrap(),
+            ipc_api::checkpoint::BitcoinCheckpointSignature {
+                unsigned_psbt: ipc_api::checkpoint::UnsignedPsbt::encode(&[20]).unwrap(),
+                signature: vec![20; 64],
+                transfer_tx: ipc_api::checkpoint::BitcoinTx::encode(&[]).unwrap(),
+            },
+        )
+        .unwrap();
+    post_gateway_call(&gateway, &mut state, &client, calldata);
+    assert_eq!(signing_heights(&mut state), [30]);
+}
+
+#[tokio::test]
 async fn execution_posts_an_estimate_only_at_h_minus_five() {
     let client = SubnetClient::new();
     let provider = Provider::new(provider_reply);
@@ -1055,6 +1095,101 @@ async fn a_validator_without_an_estimate_posts_none() {
     let _ = broadcast(&client, &provider, vec![], true).await;
     assert_eq!(provider.requests.lock().unwrap().len(), 1);
     assert!(client.posts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_bitcoin_signature_does_not_stop_the_next_checkpoint() {
+    let provider = Provider::new(|request| {
+        if request["method"] == "gencheckpointpsbt"
+            && request["params"]["checkpoint_hash"] == "14".repeat(32)
+        {
+            return json!({"error":{"code":-32603,"message":"validator key unavailable","data":null}});
+        }
+        provider_reply(request)
+    });
+    let client = SubnetClient::new();
+    let _ = broadcast(
+        &client,
+        &provider,
+        vec![
+            checkpoint_to_sign(20, Some(10)),
+            checkpoint_to_sign(30, Some(20)),
+        ],
+        false,
+    )
+    .await;
+    let requests = provider.requests.lock().unwrap();
+    let attempts: Vec<_> = requests
+        .iter()
+        .filter(|r| r["method"] == "gencheckpointpsbt")
+        .map(|r| r["params"]["checkpoint_hash"].as_str().unwrap())
+        .collect();
+    assert_eq!(attempts, ["14".repeat(32), "1e".repeat(32)]);
+    assert!(matches!(client.posts.lock().unwrap().as_slice(),
+        [Calls::AddBitcoinCheckpointSignature(call)] if call.height.as_u64() == 30));
+}
+
+#[tokio::test]
+async fn fresh_rates_request_bitcoin_signatures_on_the_first_signing() {
+    let provider = Provider::new(|request| {
+        if request["method"] == "getsubnetcheckpoint" {
+            json!({"result": null})
+        } else {
+            provider_reply(request)
+        }
+    });
+    let client = SubnetClient {
+        checkpoints: Arc::new(BTreeMap::from([
+            (10, checkpoint_with_subnet_at(10)),
+            (20, checkpoint_with_subnet_at(20)),
+        ])),
+        ..SubnetClient::new()
+    };
+    let gateway = GatewayCaller::default();
+    let (store, mut params) = subnet_state(&client).await;
+    let mut state = executing_at(&store, &params, &client, 19);
+    let estimate = gateway.add_fee_estimate_calldata(42).unwrap();
+    post_gateway_call(&gateway, &mut state, &client, estimate);
+    params.state_root = state.commit().unwrap().0;
+
+    let mut state = executing_at(&store, &params, &client, 20);
+    create_checkpoint_in_state(&mut state, 20);
+    assert_eq!(
+        gateway.checkpoint_fee_rate(&mut state, 20).unwrap(),
+        (42, 20)
+    );
+    assert!(newly_final_checkpoints(&gateway, &mut state, 19, 20)
+        .unwrap()
+        .is_empty());
+    let mut first_signing = newly_final_checkpoints(&gateway, &mut state, 20, 21).unwrap();
+    set_previous_heights_and_fee_rates(&gateway, &mut state, 10, 21, &mut first_signing);
+    broadcast_signatures(
+        &client,
+        &client.context(),
+        &gateway,
+        ChainID::from(4),
+        first_signing,
+        21,
+        Some(subnet_id()),
+        Some(provider.manager()),
+        10,
+        false,
+    )
+    .await
+    .unwrap();
+    let requests = provider.requests.lock().unwrap();
+    let signing: Vec<_> = requests
+        .iter()
+        .filter(|r| r["method"] == "gencheckpointpsbt")
+        .collect();
+    assert_eq!(signing.len(), 1);
+    assert_eq!(signing[0]["params"]["fee_rate"], 42);
+    let posts = client.posts.lock().unwrap();
+    assert!(posts.iter().any(
+        |call| matches!(call, Calls::AddCheckpointSignature(call) if call.height.as_u64() == 20)
+    ));
+    assert!(posts.iter().any(|call| matches!(call, Calls::AddBitcoinCheckpointSignature(call) if call.height.as_u64() == 20)));
+    assert!(!requests.iter().any(|r| r["method"] == "getfeeestimate"));
 }
 
 #[tokio::test]
