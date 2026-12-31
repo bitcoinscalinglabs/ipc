@@ -222,6 +222,29 @@ contract CheckpointFeeRateTest is IntegrationTestBase {
         _assertRate(2 * H, 50, 2 * H);
     }
 
+    function testAValidatorOnlyInThePreviousConfigurationPostsNoCountingEstimate() public {
+        _gateway(1, 1, 1);
+        // The configuration update of H removes validator 0.
+        StakingChangeRequest[] memory changes = new StakingChangeRequest[](1);
+        changes[0] = StakingChangeRequest({
+            configurationNumber: 1,
+            change: StakingChange({validator: vm.addr(100), op: StakingOperation.Withdraw, payload: abi.encode(1)})
+        });
+        vm.startPrank(FilAddress.SYSTEM_ACTOR);
+        gatewayDiamond.topDownFinalizer().storeValidatorChanges(changes);
+        uint64 configurationNumber = gatewayDiamond.topDownFinalizer().applyFinalityChanges();
+        vm.stopPrank();
+        _create(H, configurationNumber);
+
+        _post(1, 10, 2 * H - 1);
+        _post(2, 20, 2 * H - 1);
+        // With the estimate of validator 0 the median would be 20, without it the lower estimate 10.
+        vm.prank(vm.addr(100));
+        try gatewayDiamond.checkpointer().addFeeEstimate(90) {} catch {}
+        _create(2 * H, 0);
+        _assertRate(2 * H, 10, 2 * H);
+    }
+
     function testTheMedianFollowsTheDefinitionOfTheSpecification() public {
         for (uint256 round; round < 60; round++) {
             uint256 n = 1 + _random(round, 0, 0) % 12;
