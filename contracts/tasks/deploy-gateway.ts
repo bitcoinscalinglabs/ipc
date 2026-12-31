@@ -13,6 +13,7 @@ const gatewayConstructorParams = {
     },
     genesisValidators: [],
     commitSha: undefined, // Will be set later.
+    powerScale: 3,
 }
 
 task('deploy-gateway')

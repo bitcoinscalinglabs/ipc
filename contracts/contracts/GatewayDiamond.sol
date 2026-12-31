@@ -40,6 +40,8 @@ contract GatewayDiamond {
         uint8 ipcBtcDecimals;
         // True only on the emission chain
         bool ipcBtcRegisterNative;
+        // Collateral to power conversion of the subnet's power table.
+        int8 powerScale;
     }
 
     constructor(IDiamond.FacetCut[] memory _diamondCut, ConstructorParams memory params) {
@@ -69,6 +71,7 @@ contract GatewayDiamond {
         s.networkName = params.networkName;
         s.bottomUpCheckPeriod = params.bottomUpCheckPeriod;
         s.majorityPercentage = params.majorityPercentage;
+        s.powerScale = params.powerScale;
         s.checkpointQuorumMap.retentionHeight = 1;
         s.commitSha = params.commitSha;
         s.wrappedTokenFactory = params.wrappedTokenFactory;

@@ -263,6 +263,7 @@ where
                 let period = self.gateway.bottom_up_check_period(&mut state)?;
                 let at_period_multiple = block_height % period == 0;
                 let resign = prev_final.is_none() || at_period_multiple;
+                let post_fee_estimate = checkpoint::should_post_fee_estimate(block_height, period);
 
                 let mut to_sign = match prev_final {
                     Some(prev_final) => checkpoint::newly_final_checkpoints(
@@ -275,8 +276,8 @@ where
                     None => Vec::new(),
                 };
 
-                // The CometBFT sync status is requested only when there is signing work.
-                if (!to_sign.is_empty() || resign) && !self.syncing().await {
+                // The CometBFT sync status is requested only when there is work to submit.
+                if (!to_sign.is_empty() || resign || post_fee_estimate) && !self.syncing().await {
                     if resign {
                         let checkpointed = self
                             .eots_tally
@@ -301,7 +302,7 @@ where
                         }
                     }
 
-                    if !to_sign.is_empty() {
+                    if !to_sign.is_empty() || post_fee_estimate {
                         checkpoint::set_previous_heights_and_fee_rates(
                             &self.gateway,
                             &mut state,
@@ -326,6 +327,7 @@ where
                                 subnet_id,
                                 parent_manager,
                                 period,
+                                post_fee_estimate,
                             )
                             .await;
                             if let Err(e) = res {

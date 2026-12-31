@@ -497,6 +497,7 @@ impl GenesisBuilder {
             ipc_params: genesis.ipc.as_ref(),
             chain_id: out.chain_id,
             hardhat: &self.hardhat,
+            power_scale: out.power_scale,
         };
 
         deploy_contracts(
@@ -546,6 +547,7 @@ struct DeployConfig<'a> {
     ipc_params: Option<&'a IpcParams>,
     chain_id: ChainID,
     hardhat: &'a Hardhat,
+    power_scale: PowerScale,
 }
 
 fn deploy_contracts(
@@ -608,6 +610,7 @@ fn deploy_contracts(
             validators,
             wrapped_token_factory_addr,
             ipc_btc_seed,
+            config.power_scale,
         )
         .context("failed to create gateway constructor")?;
 

@@ -39,7 +39,8 @@ contract L1GatewayActorDiamond is IntegrationTestBase {
             ipcBtcName: "IPC-BTC",
             ipcBtcSymbol: "IPC-BTC",
             ipcBtcDecimals: 18,
-            ipcBtcRegisterNative: false
+            ipcBtcRegisterNative: false,
+            powerScale: 18
         });
 
         return params;
@@ -73,7 +74,8 @@ contract L2GatewayActorDiamond is IntegrationTestBase {
             ipcBtcName: "IPC-BTC",
             ipcBtcSymbol: "IPC-BTC",
             ipcBtcDecimals: 18,
-            ipcBtcRegisterNative: false
+            ipcBtcRegisterNative: false,
+            powerScale: 18
         });
 
         return params;
@@ -110,7 +112,8 @@ contract L3GatewayActorDiamond is IntegrationTestBase {
             ipcBtcName: "IPC-BTC",
             ipcBtcSymbol: "IPC-BTC",
             ipcBtcDecimals: 18,
-            ipcBtcRegisterNative: false
+            ipcBtcRegisterNative: false,
+            powerScale: 18
         });
 
         return params;

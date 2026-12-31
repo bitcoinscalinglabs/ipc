@@ -144,7 +144,8 @@ contract GatewayDiamondErcTransferTest is Test, IntegrationTestBase {
             ipcBtcName: "IPC-BTC",
             ipcBtcSymbol: "IPC-BTC",
             ipcBtcDecimals: 18,
-            ipcBtcRegisterNative: false
+            ipcBtcRegisterNative: false,
+            powerScale: 18
         });
         targetGateway = createGatewayDiamond(targetParams);
 

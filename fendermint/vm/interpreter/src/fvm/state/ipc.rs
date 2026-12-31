@@ -268,8 +268,7 @@ impl<DB: Blockstore + Clone> GatewayCaller<DB> {
         Ok((membership.configuration_number, power_table))
     }
 
-    /// Construct the input parameters for adding a signature to the checkpoint, with the
-    /// validator's fee estimate in sat/vB.
+    /// Construct the input parameters for adding a signature to the checkpoint.
     ///
     /// This will need to be broadcasted as a transaction.
     pub fn add_checkpoint_signature_calldata(
@@ -278,7 +277,6 @@ impl<DB: Blockstore + Clone> GatewayCaller<DB> {
         power_table: &[Validator<Power>],
         validator: &Validator<Power>,
         secret_key: &SecretKey,
-        fee_estimate: u32,
     ) -> anyhow::Result<et::Bytes> {
         debug_assert_eq!(validator.public_key.0, secret_key.public_key());
 
@@ -307,7 +305,6 @@ impl<DB: Blockstore + Clone> GatewayCaller<DB> {
             membership_proof,
             weight,
             signature,
-            fee_estimate,
         );
 
         let calldata = call
@@ -315,6 +312,13 @@ impl<DB: Blockstore + Clone> GatewayCaller<DB> {
             .ok_or_else(|| anyhow!("no calldata for adding signature"))?;
 
         Ok(calldata)
+    }
+
+    /// Calldata of the submission of the validator's fee estimate in sat/vB.
+    pub fn add_fee_estimate_calldata(&self, fee_estimate: u32) -> anyhow::Result<et::Bytes> {
+        let call = self.checkpointing.contract().add_fee_estimate(fee_estimate);
+        call.calldata()
+            .ok_or_else(|| anyhow!("no calldata for adding a fee estimate"))
     }
 
     pub fn add_bitcoin_checkpoint_signature_calldata(

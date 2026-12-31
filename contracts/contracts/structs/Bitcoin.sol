@@ -52,3 +52,9 @@ struct CheckpointFeeRate {
     uint32 rate;
     uint256 recordedAt;
 }
+
+/// @dev A validator's fee estimate in sat/vB and the subnet height of the subnet block that included it.
+struct FeeEstimate {
+    uint32 estimate;
+    uint256 height;
+}

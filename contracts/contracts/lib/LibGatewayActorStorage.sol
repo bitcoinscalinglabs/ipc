@@ -6,7 +6,7 @@ import {QuorumMap} from "../structs/Quorum.sol";
 import {BottomUpCheckpoint, BottomUpMsgBatch, IpcEnvelope, ParentFinality} from "../structs/CrossNet.sol";
 import {SubnetID, Subnet, ParentValidatorsTracker} from "../structs/Subnet.sol";
 import {Membership} from "../structs/Subnet.sol";
-import {BitcoinCheckpoint, SlashOutput, CarriedSlashOutput, CheckpointFeeRate} from "../structs/Bitcoin.sol";
+import {BitcoinCheckpoint, SlashOutput, CarriedSlashOutput, CheckpointFeeRate, FeeEstimate} from "../structs/Bitcoin.sol";
 import {AccountHelper} from "../lib/AccountHelper.sol";
 import {FilAddress} from "fevmate/contracts/utils/FilAddress.sol";
 import {EnumerableSet} from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
@@ -113,16 +113,16 @@ struct GatewayActorStorage {
     mapping(address => uint256) tokenRegistrationHeight;
     /// @notice Index in `registeredTokenAddresses` of the first token whose supply the next checkpoint reads.
     uint256 supplyReadStart;
-    /// @notice The fee estimate that each validator sent with its checkpoint signature, per checkpoint height.
-    mapping(uint256 => mapping(address => uint32)) feeEstimates;
-    /// @notice The total power of the configuration that signs the checkpoint of each height.
-    mapping(uint256 => uint256) checkpointTotalPower;
-    /// @notice The greatest checkpoint height whose fee estimates count, 0 while none count.
-    uint256 feeEstimatesHeight;
+    /// @notice The latest fee estimate of each validator.
+    mapping(address => FeeEstimate) feeEstimates;
     /// @notice The fee rate `r_h` of each checkpoint height.
     mapping(uint256 => CheckpointFeeRate) checkpointFeeRates;
     /// @notice The first fee rate recorded: `r_h` of every checkpoint height up to the subnet height that recorded it.
     CheckpointFeeRate firstCheckpointFeeRate;
+    /// @notice Collateral to power conversion: one power per 10^(18 - powerScale) units of `Validator.weight`.
+    int8 powerScale;
+    /// @notice The fee rate of the last checkpoint that has one, 0 while none has.
+    uint32 lastCheckpointFeeRate;
 }
 
 struct TokenMetadata {

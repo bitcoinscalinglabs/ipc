@@ -438,6 +438,7 @@ pub mod gateway {
         pub ipc_btc_decimals: u8,
         // Set on the emission chain
         pub ipc_btc_register_native: bool,
+        pub power_scale: i8,
     }
 
     pub struct IpcBtcSeed {
@@ -455,6 +456,7 @@ pub mod gateway {
             validators: Vec<Validator<Collateral>>,
             wrapped_token_factory: H160,
             ipc_btc: IpcBtcSeed,
+            power_scale: i8,
         ) -> anyhow::Result<Self> {
             // Every validator has an Ethereum address.
             let validators = validators
@@ -491,6 +493,7 @@ pub mod gateway {
                 ipc_btc_symbol: ipc_btc.symbol,
                 ipc_btc_decimals: ipc_btc.decimals,
                 ipc_btc_register_native: ipc_btc.register_native,
+                power_scale,
             })
         }
     }

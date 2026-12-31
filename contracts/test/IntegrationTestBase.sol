@@ -331,7 +331,8 @@ contract IntegrationTestBase is Test, TestParams, TestRegistry, TestSubnetActor,
             ipcBtcName: "IPC-BTC",
             ipcBtcSymbol: "IPC-BTC",
             ipcBtcDecimals: 18,
-            ipcBtcRegisterNative: false
+            ipcBtcRegisterNative: false,
+            powerScale: 18
         });
         return params;
     }
@@ -350,7 +351,8 @@ contract IntegrationTestBase is Test, TestParams, TestRegistry, TestSubnetActor,
             ipcBtcName: "IPC-BTC",
             ipcBtcSymbol: "IPC-BTC",
             ipcBtcDecimals: 18,
-            ipcBtcRegisterNative: false
+            ipcBtcRegisterNative: false,
+            powerScale: 18
         });
         return params;
     }
